@@ -68,7 +68,6 @@ def execute_prepared_runs(
         prepared_runs.orc_id,
         prepared_runs.output_folder,
         registry_replay=getattr(prepared_runs, "registry_replay", None),
-        ese_replay=getattr(prepared_runs, "ese_replay", None),
     )
     for errors in prepared_runs.errors:
         logger.error(f"{errors}")

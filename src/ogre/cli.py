@@ -96,7 +96,7 @@ def main() -> None:
     )
     run.add_argument(
         "--configuration",
-        help="Optional Ogre YAML file for registry and ESE replay settings.",
+        help="Optional Ogre YAML file for the global registry replay setting.",
     )
     _ = run.add_argument("--computer_name", required=True, help="Identifier of the machine where the input file comes from. This value is stored in the output metadata.")
     _ = run.add_argument("--output_folder", required=True, help="Destination directory where output will be written.")

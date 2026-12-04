@@ -270,13 +270,13 @@ def _stat_key(value: os.stat_result) -> tuple[int, ...]:
 
 
 @contextmanager
-def _stable_file(evidence: RegistryEvidence, *, label: str = "Registry"):
+def _stable_file(evidence: RegistryEvidence):
     path = evidence.path.absolute()
     root = evidence.root.absolute() if evidence.root is not None else path.parent
     try:
         relative = path.relative_to(root)
     except ValueError as error:
-        raise RegistryInputError("input_changed", f"{label} input escapes its source root: {path}") from error
+        raise RegistryInputError("input_changed", f"Registry input escapes its source root: {path}") from error
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
 
@@ -284,12 +284,12 @@ def _stable_file(evidence: RegistryEvidence, *, label: str = "Registry"):
         try:
             resolved = path.resolve(strict=True)
         except RuntimeError as error:
-            raise RegistryInputError("input_changed", f"{label} input traverses a link: {path}") from error
+            raise RegistryInputError("input_changed", f"Registry input traverses a link: {path}") from error
         if resolved != path:
-            raise RegistryInputError("input_changed", f"{label} input path traverses a link: {path}")
+            raise RegistryInputError("input_changed", f"Registry input path traverses a link: {path}")
         current = path.lstat()
         if not stat.S_ISREG(current.st_mode):
-            raise RegistryInputError("io_error", f"{label} input is not a regular file: {path}")
+            raise RegistryInputError("io_error", f"Registry input is not a regular file: {path}")
         return current
 
     before = verify_path()
@@ -308,14 +308,14 @@ def _stable_file(evidence: RegistryEvidence, *, label: str = "Registry"):
         opened = os.fstat(fd)
         signature = _stat_key(before)
         if _stat_key(opened) != signature:
-            raise RegistryInputError("input_changed", f"{label} input changed before reading: {path}")
+            raise RegistryInputError("input_changed", f"Registry input changed before reading: {path}")
         yield stream, before.st_size
         try:
             unchanged = _stat_key(verify_path()) == signature and _stat_key(os.fstat(fd)) == signature
         except OSError:
             unchanged = False
         if not unchanged:
-            raise RegistryInputError("input_changed", f"{label} input changed during reading: {path}")
+            raise RegistryInputError("input_changed", f"Registry input changed during reading: {path}")
 
 
 def _read_log(evidence: RegistryEvidence, limit: int) -> tuple[bytes, str]:

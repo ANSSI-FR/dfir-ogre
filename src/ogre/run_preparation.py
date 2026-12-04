@@ -29,8 +29,6 @@ from .dfir_orc_unpack import (
     load_archive_metadata,
     unpack_dfir_orc,
 )
-from .ese_backend import default_ese_command
-from .ese_replay import EseEvidenceIndex, EseReplayPreparation
 from .orc_mapping import compile_mapping_pattern
 from .folder_input import (
     plan_folder_exclusions,
@@ -227,7 +225,6 @@ class BatchEntryBuilder:
         *,
         source_name: str | None = None,
         effective_path: str | None = None,
-        ese_source_directory: str | None = None,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
         output = []
@@ -260,8 +257,6 @@ class BatchEntryBuilder:
         params = self.resolver.resolve_mapping_params(
             mapping, archive, source_name=source_name
         )
-        if ese_source_directory is not None:
-            params["ese_source_directory"] = ese_source_directory
         run_config = RunConfiguration(
             output,
             mapping.force_nake_case,
@@ -313,7 +308,6 @@ class PluginDefinition:
     module: str
     batch: bool
     accepts_recovered_registry: bool = False
-    ese_log_base: str | None = None
 
     @property
     def module_name(self) -> str:
@@ -386,7 +380,6 @@ class ArchivePlanResult:
     errors: list[str]
     last_archive: str
     registry_replay: list[dict[str, Any]] | None = None
-    ese_replay: list[dict[str, Any]] | None = None
 
 
 class RegistryReplayPreparation:
@@ -446,7 +439,6 @@ class MappingRunPlanner:
         load_parser: Callable[[str], tuple[str, bool]],
         *,
         registry_replay: RegistryReplayPreparation | None = None,
-        ese_replay: EseReplayPreparation | None = None,
     ):
         self.configuration = configuration
         self.parsers = parsers
@@ -454,7 +446,6 @@ class MappingRunPlanner:
         self.builder = builder
         self.load_parser = load_parser
         self.registry_replay = registry_replay
-        self.ese_replay = ese_replay
 
     def add_source(
         self,
@@ -464,7 +455,6 @@ class MappingRunPlanner:
         *,
         source_name: str | None = None,
         registry_evidence: RegistryEvidenceIndex | None = None,
-        ese_evidence: EseEvidenceIndex | None = None,
     ) -> None:
         archive_outputs = {
             name: self.resolver.resolve_archive_output(
@@ -505,25 +495,6 @@ class MappingRunPlanner:
                         mapping.mapping_label,
                     )
                 )
-            ese_source_directory = None
-            if (
-                parser_definition.ese_log_base
-                and self.ese_replay is not None
-            ):
-                primary = file_mapping.registry_evidence
-                if primary is None:
-                    path = Path(file_mapping.file).absolute()
-                    primary = RegistryEvidence(
-                        path, "folder" if source_name is not None else "orc", source,
-                        file_mapping.archive_name or None, None, file_mapping.archive_file,
-                        original_path=file_mapping.original_file, snapshot_id=file_mapping.vss,
-                    )
-                staged = self.ese_replay.path_for(
-                    primary, ese_evidence, parser_definition.ese_log_base, mapping.mapping_label,
-                )
-                if staged != primary.path:
-                    effective_path = str(staged)
-                    ese_source_directory = str(primary.path.parent)
             batch_entry = self.builder.build(
                 source,
                 archive_outputs,
@@ -531,7 +502,6 @@ class MappingRunPlanner:
                 selection,
                 source_name=source_name,
                 effective_path=effective_path,
-                ese_source_directory=ese_source_directory,
             )
             runs.add(
                 batch_entry,
@@ -542,20 +512,6 @@ class MappingRunPlanner:
                 is_batched,
                 mapping.timeout,
             )
-
-
-def _ese_preparation(
-    configuration: Configuration, parsers: dict[str, PluginDefinition],
-) -> tuple[tuple[str, ...], EseReplayPreparation | None]:
-    if not configuration.ese_replay:
-        return (), None
-    prefixes = tuple(sorted({parser.ese_log_base for parser in parsers.values() if parser.ese_log_base}))
-    if not prefixes:
-        return (), None
-    command = configuration.ese_replay_command or default_ese_command()
-    return prefixes if command is not None else (), EseReplayPreparation(
-        Path(configuration.temp_folder), command, configuration.default_timeout,
-    )
 
 
 class ArchiveRunPlanner:
@@ -598,7 +554,6 @@ class ArchiveRunPlanner:
             if self.registry_replay
             else None
         )
-        ese_prefixes, ese_preparation = _ese_preparation(self.configuration, self.parsers)
         mapping_planner = MappingRunPlanner(
             self.configuration,
             self.parsers,
@@ -606,15 +561,12 @@ class ArchiveRunPlanner:
             builder,
             self.load_parser,
             registry_replay=replay_preparation,
-            ese_replay=ese_preparation,
         )
 
         build_inventory = self.registry_replay and any(
             parser.accepts_recovered_registry for parser in self.parsers.values()
         )
-        unpack_options: dict[str, Any] = {"registry_replay": True} if build_inventory else {}
-        if ese_prefixes:
-            unpack_options["ese_prefixes"] = ese_prefixes
+        unpack_options = {"registry_replay": True} if build_inventory else {}
         for archive in self.outcome.archives:
             last_archive = archive
             unpacked = self.unpack(
@@ -631,7 +583,6 @@ class ArchiveRunPlanner:
                 unpacked.valid_mapping,
                 grouper,
                 registry_evidence=unpacked.registry_evidence,
-                ese_evidence=unpacked.ese_evidence,
             )
 
         builder.finalize_output_names()
@@ -640,7 +591,6 @@ class ArchiveRunPlanner:
             errors,
             last_archive,
             replay_preparation.reports() if replay_preparation is not None else None,
-            (ese_preparation.reports() or None) if ese_preparation is not None else None,
         )
 
 
@@ -717,7 +667,6 @@ def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
                 module_name,
                 batch,
                 getattr(description, "accepts_recovered_registry", False) is True,
-                getattr(description, "ese_log_base", None),
             )
 
     return parser_dict
@@ -736,7 +685,6 @@ class PrepareRunResult:
     source_folder: str | None = None
     run_id: str | None = None
     registry_replay: list[dict[str, Any]] | None = None
-    ese_replay: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -799,7 +747,7 @@ def prepare_runs(
     try:
         plan = planner.plan()
     except BaseException:
-        if registry_replay or context.configuration.ese_replay:
+        if registry_replay:
             shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
         raise
     return PrepareRunResult(
@@ -812,7 +760,6 @@ def prepare_runs(
         report_folder,
         context.configuration.temp_folder,
         registry_replay=plan.registry_replay,
-        ese_replay=plan.ese_replay,
     )
 
 
@@ -845,15 +792,13 @@ def prepare_folder_runs(
     )
     report_folder = resolver.resolve_report_folder()
     exclusions = plan_folder_exclusions(root, configuration, resolver, conf_file)
-    ese_prefixes, ese_preparation = _ese_preparation(configuration, parsers)
-    if registry_replay or ese_preparation is not None:
+    if registry_replay:
         init_logger(conf_file)
     build_inventory = registry_replay and any(
         parser.accepts_recovered_registry for parser in parsers.values()
     )
     scanned = scan_folder(
-        root, configuration.mapping, exclusions, registry_replay=build_inventory,
-        **({"ese_prefixes": ese_prefixes} if ese_prefixes else {}),
+        root, configuration.mapping, exclusions, registry_replay=build_inventory
     )
     errors = list(scanned.errors)
     if not scanned.valid_mapping:
@@ -886,7 +831,6 @@ def prepare_folder_runs(
         builder,
         load_plugin_parser,
         registry_replay=replay_preparation,
-        ese_replay=ese_preparation,
     )
     try:
         mapping_planner.add_source(
@@ -895,12 +839,11 @@ def prepare_folder_runs(
             runs,
             source_name=root.name,
             registry_evidence=scanned.registry_evidence,
-            ese_evidence=scanned.ese_evidence,
         )
         builder.finalize_output_names()
         validate_concrete_folder_outputs(root, runs, exclusions)
     except BaseException:
-        if registry_replay or ese_preparation is not None:
+        if registry_replay:
             shutil.rmtree(configuration.temp_folder, ignore_errors=True)
         raise
 
@@ -916,5 +859,4 @@ def prepare_folder_runs(
         str(root),
         Path(configuration.temp_folder).name,
         replay_preparation.reports() if replay_preparation is not None else None,
-        (ese_preparation.reports() or None) if ese_preparation is not None else None,
     )

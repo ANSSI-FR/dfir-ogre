@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest import TestCase, mock, skipUnless
 
 from .hardening_helpers import registry_dirt_fixture
-from .test_ese_headers import _database_page, _log_page
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -90,14 +89,6 @@ class CliBatchFixture(OgreBatchedPlugin):
     def parse(self, input_files, plugin_file):
         entry = input_files[0]
         return parse_result(entry.file, plugin_file, entry.run_config, entry.metadata)
-
-
-class EseFixture(OgrePlugin):
-    def description(self):
-        return SimpleNamespace(get_command=lambda: 'EseFixture', ese_log_base='edb')
-
-    def parse(self, input_file, plugin_file, run_config, metadata):
-        return parse_result(input_file, plugin_file, run_config, metadata)
 
 
 class CollectorFixture(OgrePlugin):
@@ -318,47 +309,6 @@ class TestPluginCli(TestCase):
                         {path.name: path.read_bytes() for path in output.iterdir()},
                         {name: b"existing evidence\n"},
                     )
-
-
-    def test_ese_replay_writes_sidecar_and_respects_the_global_setting(self):
-        with TemporaryDirectory() as directory:
-            folder = Path(directory)
-            log = _log_page(generation=1)
-            (folder / "edb.log").write_bytes(log + bytes(61440))
-            dirty = _database_page(page_size=4096, bounds=(1, 1), committed=1) * 2
-            clean = folder / "clean.db"
-            clean.write_bytes(_database_page(page_size=4096, state=3) * 2)
-            adapter = folder / "esent.py"
-            adapter.write_text(
-                "from pathlib import Path\n"
-                "import sys\n"
-                "assert sys.argv[1:] == ['/r', 'edb', '/d']\n"
-                f"Path('qmgr.db').write_bytes(Path({str(clean)!r}).read_bytes())\n",
-                encoding="utf-8",
-            )
-            settings = folder / "ogre.yaml"
-            settings.write_text(
-                "ese_replay_command: " + json.dumps([sys.executable, str(adapter)]),
-                encoding="utf-8",
-            )
-            result = self.run_fixture(
-                folder, "qmgr.db", content=dirty, parser="EseFixture",
-                extra_args=("--configuration", str(settings)),
-            )
-            self.assertEqual(result.returncode, 0, self.logs(result))
-            report = json.loads((folder / "output" / "qmgr.ese-replay.json").read_text())
-            replay, = report["ese_replay"]
-            self.assertEqual((replay["status"], replay["generations"]), ("recovered", [1]))
-            self.assertEqual((folder / "qmgr.db").read_bytes(), dirty)
-            self.assertFalse(list((folder / "output").glob(".ogre-plugin-*")))
-
-            settings.write_text("ese_replay: false", encoding="utf-8")
-            disabled = self.run_fixture(
-                folder, "qmgr.db", content=dirty, parser="EseFixture",
-                extra_args=("--configuration", str(settings), "--output_name", "disabled"),
-            )
-            self.assertEqual(disabled.returncode, 0, self.logs(disabled))
-            self.assertFalse((folder / "output" / "disabled.ese-replay.json").exists())
 
     def test_registry_replay_reports_eligible_plugin_and_respects_dry_run(self):
         with TemporaryDirectory() as directory:
