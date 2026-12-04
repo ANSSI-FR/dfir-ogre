@@ -118,6 +118,14 @@ mapping:
     output:
       - timeline
 
+  # Classic Chrome and Edge session snapshots and recently closed tabs
+  - original_file_pattern: '(?:.*\\)?(?:Google\\Chrome[^\\]*|Microsoft\\Edge)\\User Data\\(?:Default|Profile [0-9]+|Guest Profile)\\(?:Current|Last) (?:Session|Tabs)$'
+    plugin_file: $plugin_folder/chromium_session.xml
+    mapping_label: chromium_session
+    output:
+      - timeline
+      - raw_data
+
   # Evtx
   - original_file_pattern: '.*\.evtx$'
     plugin_file: $plugin_folder/evtx.xml
@@ -173,6 +181,14 @@ mapping:
     mapping_label: browser_history
     output:
       - timeline
+
+  # Compressed Firefox session snapshots and recovery backups
+  - original_file_pattern: '(?:.*\\)?Mozilla\\Firefox\\Profiles\\[^\\]+\\(?:sessionstore[^\\]*\.jsonlz4|sessionstore-backups\\(?:[^\\]+\.jsonlz4(?:-[0-9]+)?|[^\\]+\.baklz4))$'
+    plugin_file: $plugin_folder/firefox_session.xml
+    mapping_label: firefox_session
+    output:
+      - timeline
+      - raw_data
 
   # GetThis
   - archive_file_pattern: '(.*/)?GetThis\.csv$'

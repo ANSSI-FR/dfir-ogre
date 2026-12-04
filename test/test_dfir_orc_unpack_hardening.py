@@ -120,6 +120,71 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                 self.assertIsNone(matched.original_file)
                 self.assertEqual(Path(matched.file).read_bytes(), contents)
 
+    def test_browser_session_routes_select_distinct_sources_from_history(self):
+        samples = {
+            "chrome_session.data": (
+                r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Current Session",
+                "chromium_session",
+            ),
+            "edge_tabs.data": (
+                r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Last Tabs",
+                "chromium_session",
+            ),
+            "firefox_backup.data": (
+                r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\sessionstore-backups\recovery.baklz4",
+                "firefox_session",
+            ),
+            "firefox_upgrade.data": (
+                r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\sessionstore-backups\upgrade.jsonlz4-20260101",
+                "firefox_session",
+            ),
+            "chrome_history.data": (
+                r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\History",
+                "browser_history",
+            ),
+            "firefox_history.data": (
+                r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\places.sqlite",
+                "browser_history",
+            ),
+            "firefox_bookmarks.data": (
+                r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\bookmarkbackups\bookmarks.jsonlz4",
+                None,
+            ),
+        }
+        work = Path(self.temp_folder).resolve()
+        inner = work / "GetBrowsers_Artefacts.7z"
+        main = work / "collection.7z"
+        index = work / "GetThis.csv"
+        with index.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                ["SampleName", "FullName", "CreationDate", "LastModificationDate", "SnapshotID"]
+            )
+            for name, (path, _) in samples.items():
+                writer.writerow([name, path, "", "", ""])
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.write(index, index.name)
+            for name in samples:
+                archive.writestr(b"sample", name)
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+
+        configuration = Path(__file__).resolve().parents[1] / "configuration"
+        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+            with self.subTest(profile=profile):
+                document = yaml.safe_load((configuration / profile).read_text())
+                mappings = [
+                    load_mapping(rule, 3600, True)
+                    for rule in document["mapping"]
+                    if rule["mapping_label"] in {"chromium_session", "firefox_session", "browser_history"}
+                ]
+                result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
+                self.assertEqual(result.errors, [])
+                self.assertCountEqual(
+                    [(entry.archive_file, entry.mapping.mapping_label) for entry in result.valid_mapping],
+                    [(name, label) for name, (_, label) in samples.items() if label],
+                )
+
     def test_json_archive_definition_requires_unencrypted_archives(self):
         archive_definition = """{
             "id": "{9219B312-D3E5-4CD7-A87E-B21350B01B4B}",
