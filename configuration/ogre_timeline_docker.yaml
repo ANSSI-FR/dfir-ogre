@@ -195,6 +195,13 @@ mapping:
     output:
       - timeline
 
+  # Scheduled task files collected by GetThis
+  - original_file_pattern: '^(?:[A-Z]:)?\\Windows\\(?:System32\\Tasks\\.+|Tasks\\.+\.job)$'
+    plugin_file: $plugin_folder/scheduled_task_file.xml
+    mapping_label: scheduled_task_files
+    output:
+      - timeline
+
   # Prefetch
   - original_file_pattern: '.*\\prefetch\\.*\.pf$'
     plugin_file: $plugin_folder/prefetch.xml
