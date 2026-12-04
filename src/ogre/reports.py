@@ -2,6 +2,8 @@ import importlib.metadata
 import json
 import logging
 from dataclasses import asdict, dataclass, is_dataclass
+from math import fsum
+from typing import Any
 
 from typing_extensions import override
 
@@ -42,6 +44,23 @@ class ArchiveReport:
     parsing_errors: list[str]
     summary: list[ParserResult]
     run_results: list[RunResult]
+    registry_replay: list[dict[str, Any]] | None = None
+    registry_replay_summary: dict[str, int | float] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.registry_replay is None:
+            del data["registry_replay"]
+            del data["registry_replay_summary"]
+        return data
+
+
+def registry_replay_summary(entries: list[dict[str, Any]]) -> dict[str, int | float]:
+    return {
+        "hives_evaluated": len(entries),
+        "total_preparation_ms": fsum(entry["preparation_ms"] for entry in entries),
+        "total_engine_ms": fsum(entry["engine_ms"] for entry in entries),
+    }
 
 
 class ReportBuilder:
@@ -62,6 +81,8 @@ class ReportBuilder:
         computer: str,
         orc_id: str | None,
         output_folder: str,
+        *,
+        registry_replay: list[dict[str, Any]] | None = None,
     ):
         self.timestamp = timestamp
         self.command_line = command_line
@@ -72,6 +93,7 @@ class ReportBuilder:
         self.parsing_errors = []
         self.run_results = []
         self.summary_builder = {}
+        self.registry_replay = registry_replay
 
     def add_extract_error(self, error: str):
         self.extract_errors.append(error)
@@ -114,6 +136,10 @@ class ReportBuilder:
             self.parsing_errors,
             summary,
             self.run_results,
+            self.registry_replay,
+            registry_replay_summary(self.registry_replay)
+            if self.registry_replay is not None
+            else None,
         )
 
 
@@ -122,6 +148,8 @@ class DataclassJSONEncoder(json.JSONEncoder):
 
     @override
     def default(self, o):
+        if isinstance(o, ArchiveReport):
+            return o.as_dict()
         if is_dataclass(o):
             return asdict(o)  # ignore  # pyright: ignore[reportArgumentType]
         return super().default(o)

@@ -1,10 +1,11 @@
 import csv
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Collection, Optional
 
 from .configuration import Mapping
+from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
 
 
 WINDOWS_SHORT_FILE_PATTERN = re.compile(".*~[0-9]+\\.[a-zA-Z0-9_]+", re.IGNORECASE)
@@ -21,6 +22,11 @@ class OriginalNameMapping:
     creation_date: Optional[str]
     modification_date: Optional[str]
     vss: str
+    index_member: str | None = None
+    volume_id: str | None = None
+    parent_frn: str | None = None
+    attribute_type: str | None = None
+    attribute_name: str | None = None
 
 
 @dataclass
@@ -35,28 +41,33 @@ class FileMapping:
     vss: Optional[str]
     error: Optional[str]
     relative_path: str = ""
+    registry_evidence: RegistryEvidence | None = None
 
 
 @dataclass
 class UnpackResult:
     valid_mapping: list[FileMapping]
     errors: list[str]
+    registry_evidence: RegistryEvidenceIndex | None = None
 
 
 @dataclass
 class NestedArchive:
     path: str
     error: Optional[str]
+    member: str | None = None
 
 
 @dataclass
 class OriginalFileMappingResult:
     name_mapping: list[OriginalNameMapping]
     errors: list[str]
+    evidence_mapping: list[OriginalNameMapping] = field(default_factory=list)
 
 
 def read_getthis_mappings(
-    csv_file: str | Path, archive: str, sample_parent: str = ""
+    csv_file: str | Path, archive: str, sample_parent: str = "", *,
+    index_member: str | None = None, registry_replay: bool = False,
 ) -> OriginalFileMappingResult:
     """Read original names, resolving samples relative to their collection CSV."""
     result = OriginalFileMappingResult([], [])
@@ -74,11 +85,8 @@ def read_getthis_mappings(
             sample = row["SampleName"]
             if not sample:
                 continue
-            # Extended attributes are not the file content named by FullName.
-            if row.get("AttrType") == "$EA":
-                continue
-            # A listed sample with no content cannot be parsed as an artifact.
-            if row.get("SizeInBytes") == "0":
+            skip_mapping = row.get("AttrType") == "$EA" or row.get("SizeInBytes") == "0"
+            if skip_mapping and not registry_replay:
                 continue
             relative = PurePosixPath(sample.replace("\\", "/"))
             if (
@@ -95,16 +103,49 @@ def read_getthis_mappings(
             if any(row[column] is None for column in required):
                 result.errors.append(f"Incomplete row {row_number} in '{csv_file}'")
                 continue
-            result.name_mapping.append(
-                OriginalNameMapping(
-                    archive,
-                    (PurePosixPath(sample_parent) / relative).as_posix(),
-                    row["FullName"],
-                    row["CreationDate"] or None,
-                    row["LastModificationDate"] or None,
-                    row["SnapshotID"],
-                )
+            original = OriginalNameMapping(
+                archive,
+                (PurePosixPath(sample_parent) / relative).as_posix(),
+                row["FullName"],
+                row["CreationDate"] or None,
+                row["LastModificationDate"] or None,
+                row["SnapshotID"],
+                index_member if index_member is not None else str(csv_file),
+                row.get("VolumeID"),
+                row.get("ParentFRN"),
+                row.get("AttrType"),
+                row.get("AttrName"),
             )
+            if not skip_mapping:
+                result.name_mapping.append(original)
+            if registry_replay:
+                result.evidence_mapping.append(original)
+    return result
+
+
+def registry_evidence_for_member(
+    base: RegistryEvidence, rows: Collection[OriginalNameMapping],
+) -> tuple[RegistryEvidence, ...]:
+    """Keep every competing identity for a collected member."""
+    if not rows:
+        return (base,)
+    evidence = {}
+    for row in rows:
+        key = (
+            row.original_name.replace("/", "\\").casefold(), row.index_member,
+            (row.volume_id or "").casefold(), row.vss.casefold(),
+            (row.parent_frn or "").casefold(),
+            (row.attribute_type.casefold() if row.attribute_type is not None else None),
+            (row.attribute_name or "").casefold(),
+        )
+        evidence.setdefault(key, replace(
+            base, index_member=row.index_member, original_path=row.original_name,
+            volume_id=row.volume_id, snapshot_id=row.vss, parent_frn=row.parent_frn,
+            attribute_type=row.attribute_type, attribute_name=row.attribute_name,
+        ))
+    result = tuple(evidence.values())
+    if len(result) > 1:
+        return tuple(replace(item, provenance_error="ambiguous") for item in result)
     return result
 
 

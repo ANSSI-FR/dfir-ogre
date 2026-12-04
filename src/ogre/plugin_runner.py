@@ -4,9 +4,11 @@ import logging
 import multiprocessing
 import shutil
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
+import yaml
 from dfir_ogre_common import (
     BatchEntry,
     Metadata,
@@ -15,9 +17,13 @@ from dfir_ogre_common import (
     RunConfiguration,
 )
 
+from .configuration import registry_replay_setting
 from .logging import init_logger
 from .plugin_output import plan_plugin_output
 from .plugin_publication import staged_output
+from .registry_replay import plugin_registry_evidence
+from .reports import registry_replay_summary
+from .run_preparation import RegistryReplayPreparation
 
 logger = logging.getLogger(__name__)
 
@@ -108,22 +114,37 @@ def _run_plugin_direct(args, workspace_name=None):
     is_batch = root.attrib.get("batch", None)
 
     base_class = OgreBatchedPlugin if is_batch else OgrePlugin
-    parsers = [parser() for parser in base_class.__subclasses__()]
-    parsers = [
-        parser for parser in parsers if parser.description().get_command() == plugin
-    ]
+    parsers = []
+    for parser_class in base_class.__subclasses__():
+        parser = parser_class()
+        description = parser.description()
+        if description.get_command() == plugin:
+            parsers.append((parser, description))
     if not parsers:
         logger.error(f"Unknown plugin '{plugin}'")
         return False
     if len(parsers) != 1:
         logger.error(f"Multiple parsers registered for '{plugin}'")
         return False
+    parser_obj, description = parsers[0]
 
     try:
         if root.tag != "plugin":
             raise ValueError("The configuration root must be 'plugin'")
         params = parse_params(args.params)
-        plan = plan_plugin_output(args, root, plugin)
+        settings = {}
+        if configuration := getattr(args, "configuration", None):
+            with open(configuration, encoding="utf-8") as file:
+                settings = yaml.safe_load(file)
+            if not isinstance(settings, dict):
+                raise ValueError("The Ogre configuration must be a YAML mapping")
+        configured_replay = registry_replay_setting(settings)
+        override = getattr(args, "registry_replay", None)
+        registry_replay = (
+            (configured_replay if override is None else override)
+            and getattr(description, "accepts_recovered_registry", False) is True
+        )
+        plan = plan_plugin_output(args, root, plugin, registry_replay=registry_replay)
     except Exception as error:
         logger.error(f"Invalid plugin output configuration: {error}")
         return False
@@ -136,18 +157,50 @@ def _run_plugin_direct(args, workspace_name=None):
 
     metadata.archive_filename = args.filename
 
-    parser_obj = parsers[0]
     try:
         logger.info(f"Running '{plugin}', on file '{args.filename}' ")
-        with staged_output(plan.output, workspace_name) as output:
+        with ExitStack() as stack:
+            stage_name = workspace_name
+            workspace = None
+            if plan.registry_replay_file is not None:
+                folder = Path(plan.output.output_folder)
+                folder.mkdir(parents=True, exist_ok=True)
+                workspace = folder / (workspace_name or f".ogre-plugin-{uuid4().hex}")
+                workspace.mkdir(mode=0o700)
+                stack.callback(shutil.rmtree, workspace, ignore_errors=True)
+                stage_name = f"{workspace.name}/output"
+
+            output = stack.enter_context(staged_output(plan.output, stage_name))
+            filename = args.filename
+            if workspace is not None and plan.registry_replay_file is not None:
+                primary, select_logs = plugin_registry_evidence(Path(filename))
+                replay = RegistryReplayPreparation(workspace / "registry-replay")
+                effective_path = replay.path_for(primary, select_logs, plugin)
+                if effective_path != primary.path:
+                    filename = str(effective_path)
+                entries = replay.reports()
+                report_file = workspace / "registry-replay.json"
+                report_file.write_text(
+                    json.dumps(
+                        {
+                            "registry_replay": entries,
+                            "registry_replay_summary": registry_replay_summary(entries),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                report_file.rename(
+                    Path(output.output_folder) / plan.registry_replay_file.name
+                )
+
             runconfig = RunConfiguration([output], False, params)
             if is_batch:
                 result = parser_obj.parse(
-                    [BatchEntry(args.filename, runconfig, metadata)], plugin_file
+                    [BatchEntry(filename, runconfig, metadata)], plugin_file
                 )
             else:
                 result = parser_obj.parse(
-                    args.filename, plugin_file, runconfig, metadata
+                    filename, plugin_file, runconfig, metadata
                 )
             succeeded = _report_succeeded(result, args.filename, plugin)
         return succeeded

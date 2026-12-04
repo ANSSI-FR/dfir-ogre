@@ -5,10 +5,13 @@ import datetime
 import logging
 import re
 import sys
-from dataclasses import asdict
 from typing import Any
 
-from .archive_runner import execute_prepared_runs, write_report_and_cleanup
+from .archive_runner import (
+    cleanup_prepared_run,
+    execute_prepared_runs,
+    write_report_and_cleanup,
+)
 from .logging import init_logger
 from .run_preparation import prepare_folder_runs
 
@@ -21,6 +24,8 @@ def parse_folder(
     global_vars: dict[str, str],
     computer_name: str | None,
     command_line: str,
+    *,
+    registry_replay: bool | None = None,
 ) -> dict[str, Any]:
     started_at = datetime.datetime.now(datetime.timezone.utc)
     prepared = prepare_folder_runs(
@@ -29,14 +34,19 @@ def parse_folder(
         computer_name,
         global_vars,
         started_at=started_at,
+        registry_replay=registry_replay,
     )
     init_logger(configuration)
     for error in prepared.errors:
         if error.startswith("No files matched"):
             logger.warning(error)
 
-    report = execute_prepared_runs(prepared, command_line, started_at.isoformat())
-    report_data = asdict(report)
+    try:
+        report = execute_prepared_runs(prepared, command_line, started_at.isoformat())
+    except BaseException:
+        cleanup_prepared_run(prepared)
+        raise
+    report_data = report.as_dict()
     report_data["source_folder"] = prepared.source_folder
     report_data["run_id"] = prepared.run_id
     safe_computer = re.sub(r"[^A-Za-z0-9._-]", "_", prepared.computer)
@@ -54,6 +64,7 @@ def handle_folder(args: argparse.Namespace) -> None:
             global_vars,
             args.computer_name,
             " ".join(sys.argv),
+            registry_replay=getattr(args, "registry_replay", None),
         )
     except Exception as error:
         logger.error("%s", error)

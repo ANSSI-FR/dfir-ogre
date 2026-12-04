@@ -8,6 +8,7 @@ from dfir_ogre_common import OutputConfiguration
 
 DEFAULT_PLUGIN_NAME = "dfir_ogre_plugin"
 DEFAULT_TIMEOUT = 3600
+DEFAULT_REGISTRY_REPLAY = True
 
 
 @dataclass
@@ -38,6 +39,14 @@ class Configuration:
     inner_archive_password: str | None
     mapping: list[Mapping]
     output: dict[str, OutputConfiguration]
+    registry_replay: bool = DEFAULT_REGISTRY_REPLAY
+
+
+def registry_replay_setting(config: dict) -> bool:
+    enabled = config.get("registry_replay", DEFAULT_REGISTRY_REPLAY)
+    if not isinstance(enabled, bool):
+        raise ValueError("registry_replay must be a YAML boolean")
+    return enabled
 
 
 def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Mapping:
@@ -147,6 +156,7 @@ def build_configuration(config_dict: dict, global_var: dict[str, str]) -> Config
         inner_archive_password,
         mappings,
         output,
+        registry_replay_setting(config_dict),
     )
 
 

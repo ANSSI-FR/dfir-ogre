@@ -69,6 +69,12 @@ dfir-ogre orc \
     --configuration dfir-ogre/configuration/ogre.yaml
 ```
 
+Registry transaction logs are replayed by default for eligible Windows Registry
+parsers. Set `registry_replay: false` at the top level of `ogre.yaml` to disable
+replay for that configuration. Use `--disable_registry_replay` for one run or
+`--registry_replay` to enable it for one run. Command-line options take
+precedence over the YAML setting.
+
 ### Run a single plugin
 
 ```bash
@@ -87,6 +93,9 @@ dfir-ogre plugin \
 artifact or creating output files. Remove that flag to parse. The plan lists
 possible outputs from every XML mapping; missing SRUM providers, for example,
 may leave some of those files unwritten.
+
+Pass `--configuration ogre.yaml` to apply the same registry replay setting to a
+standalone plugin run. The parser still uses its XML file from `--plugin_config`.
 
 Output types are `file` (default) and `gzip`. Formats are `jsonl` (default), `csv`,
 `normalized_jsonl`, `normalized_csv`, and `analytics_jsonl`. The filename template

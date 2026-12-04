@@ -1,6 +1,9 @@
 plugin_prefixes:
   - dfir_ogre_plugin
 
+# Replay Windows Registry transaction logs before running eligible parsers.
+registry_replay: true
+
 output_folder: /data/output/$case/
 report_folder: /data/output/$case/ogre_report
 temp_folder: /tmp/ogre

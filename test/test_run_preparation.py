@@ -1,20 +1,28 @@
+import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
+import py7zr
 import yaml
 
 from dfir_ogre_common import OutputConfiguration
 
 from ogre.configuration import Configuration, Mapping
 from ogre.dfir_orc_unpack import FileMapping, OrcOutcome, UnpackResult
+from ogre.parser_execution import run_batch_parser, run_parser
+from ogre.registry_replay import plugin_registry_evidence
+from ogre.reports import registry_replay_summary
 from ogre.run_preparation import (
     ArchiveRunPlanner,
     BatchEntryBuilder,
     ParserSelection,
     PluginDefinition,
+    RegistryReplayPreparation,
     RunConfigGrouper,
     RunPreparationContext,
     VariableResolver,
@@ -22,10 +30,11 @@ from ogre.run_preparation import (
     load_config,
     load_plugin_parser,
     load_plugins,
+    prepare_folder_runs,
     prepare_runs,
 )
 
-from .hardening_helpers import TempFolderTestCase
+from .hardening_helpers import TempFolderTestCase, registry_dirt_fixture
 
 
 def _mapping(**overrides):
@@ -310,9 +319,13 @@ class TestBatchEntryBuilder(TempFolderTestCase):
                 module="ogre.void_parser",
                 batch=False,
             ),
+            effective_path=os.path.join(self.temp_folder, "replayed", "input.hive"),
         )
 
-        self.assertEqual(entry.file, os.path.abspath(file_mapping.file))
+        self.assertEqual(
+            entry.file,
+            os.path.abspath(os.path.join(self.temp_folder, "replayed", "input.hive")),
+        )
         self.assertEqual(entry.run_config.force_snake_case, True)
         self.assertEqual(
             entry.run_config.params["folder"], ".tmp/output/SampleOrc/test"
@@ -578,6 +591,27 @@ class TestRunPreparationConfigLoading(TempFolderTestCase):
 
         self.assertIn("Void", plugins)
         self.assertEqual(plugins["Void"].module, "ogre.void_parser")
+        self.assertFalse(plugins["Void"].accepts_recovered_registry)
+
+    def test_load_plugins_discovers_replay_capability_from_external_description(self):
+        module = Path(self.temp_folder) / "external_preparation_fixture.py"
+        module.write_text(
+            "from types import SimpleNamespace\n"
+            "from dfir_ogre_common import OgrePlugin\n\n"
+            "class Collector(OgrePlugin):\n"
+            "    def description(self):\n"
+            "        return SimpleNamespace(get_command=lambda: 'Collector', "
+            "accepts_recovered_registry=True)\n\n"
+            "class RegistryCollector(OgrePlugin):\n"
+            "    def description(self):\n"
+            "        return SimpleNamespace(get_command=lambda: 'RegistryCollector')\n"
+        )
+        self.addCleanup(sys.modules.pop, module.stem, None)
+        with patch.object(sys, "path", [self.temp_folder, *sys.path]):
+            plugins = load_plugins(["external_preparation_"])
+
+        self.assertTrue(plugins["Collector"].accepts_recovered_registry)
+        self.assertFalse(plugins["RegistryCollector"].accepts_recovered_registry)
 
 
 class TestRunPreparationOrchestration(TempFolderTestCase):
@@ -678,3 +712,222 @@ class TestRunPreparationOrchestration(TempFolderTestCase):
             )
 
         self.assertEqual(context.exception.args[0], "bad_output")
+
+
+class TestRegistryReplayDistribution(TempFolderTestCase):
+    def test_preparation_times_include_each_selected_hive_once(self):
+        from dfir_ogre_common import recover_registry_hive
+
+        root = Path(self.temp_folder).resolve()
+        dirty_path = root / "dirty/SYSTEM"
+        dirty_path.parent.mkdir()
+        dirty_bytes, log_bytes = registry_dirt_fixture()
+        dirty_path.write_bytes(dirty_bytes)
+        dirty_path.with_suffix(".LOG1").write_bytes(log_bytes)
+        clean_path = root / "clean/SYSTEM"
+        clean_path.parent.mkdir()
+        clean_hive = (
+            Path(__file__).resolve().parents[2] / "dfir-ogre-common/test_data/hive/testhive"
+        )
+        clean_path.write_bytes(clean_hive.read_bytes())
+        dirty, select_dirty = plugin_registry_evidence(dirty_path)
+        clean, select_clean = plugin_registry_evidence(clean_path)
+        select_dirty = Mock(wraps=select_dirty)
+        select_clean = Mock(wraps=select_clean)
+        replay = RegistryReplayPreparation(root / "work")
+
+        with (
+            patch(
+                "ogre.registry_replay.time.perf_counter_ns",
+                side_effect=[0, 5_000_000, 15_000_000, 25_000_000, 30_000_000, 37_000_000],
+            ),
+            patch("dfir_ogre_common.recover_registry_hive", wraps=recover_registry_hive) as recover,
+            self.assertLogs("ogre.run_preparation", level="INFO") as logs,
+        ):
+            recovered = replay.path_for(dirty, select_dirty, "unit")
+            self.assertEqual(replay.path_for(dirty, select_dirty, "batch"), recovered)
+            self.assertEqual(replay.path_for(clean, select_clean, "unit"), clean_path)
+            self.assertEqual(replay.path_for(clean, select_clean, "batch"), clean_path)
+
+        recover.assert_called_once()
+        select_dirty.assert_called_once()
+        select_clean.assert_not_called()
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("status=recovered entries=1 reason=- preparation_ms=25.000", logs.output[0])
+        self.assertIn("status=clean entries=0 reason=- preparation_ms=7.000", logs.output[1])
+        entries = replay.reports()
+        self.assertEqual(
+            [(entry["preparation_ms"], entry["engine_ms"], entry["mappings"]) for entry in entries],
+            [(25.0, 10.0, ["unit", "batch"]), (7.0, 0.0, ["unit", "batch"])],
+        )
+        self.assertEqual(
+            registry_replay_summary(entries),
+            {"hives_evaluated": 2, "total_preparation_ms": 32.0, "total_engine_ms": 10.0},
+        )
+
+    def test_unrecovered_hive_reuses_original_path_and_one_diagnostic(self):
+        root = Path(self.temp_folder).resolve()
+        primary_path = root / "SYSTEM"
+        primary, _ = registry_dirt_fixture()
+        primary_path.write_bytes(primary)
+        evidence, select_logs = plugin_registry_evidence(primary_path)
+        replay = RegistryReplayPreparation(root / "work")
+        with self.assertLogs("ogre.run_preparation", level="INFO") as logs:
+            self.assertEqual(replay.path_for(evidence, select_logs, "unit"), primary_path)
+            self.assertEqual(replay.path_for(evidence, select_logs, "batch"), primary_path)
+
+        self.assertEqual(len(logs.output), 1)
+        diagnostic, = replay.reports()
+        self.assertEqual(diagnostic["status"], "unrecovered")
+        self.assertEqual(diagnostic["reason"], "no_logs")
+        self.assertEqual(diagnostic["mappings"], ["unit", "batch"])
+        self.assertFalse((root / "work").exists())
+
+    def test_collection_replays_only_capable_readers(self):
+        root = Path(self.temp_folder).resolve()
+        source = root / "collection"
+        (source / "hives").mkdir(parents=True)
+        primary_path = source / "hives/SYSTEM"
+        log_path = source / "hives/SYSTEM.LOG1"
+        primary, log = registry_dirt_fixture()
+        primary_path.write_bytes(primary)
+        log_path.write_bytes(log)
+        archive = root / "collection.7z"
+        with py7zr.SevenZipFile(archive, "w") as collection:
+            collection.write(primary_path, "hives/SYSTEM")
+            collection.write(log_path, "hives/SYSTEM.LOG1")
+
+        module = root / "external_replay_distribution.py"
+        module.write_text(r'''
+from pathlib import Path
+from dfir_ogre_common import (
+    OgreBatchedPlugin, Output, PluginConfiguration,
+    PluginDescription, Record, Registry, RunReport, Value,
+)
+
+
+def write_value(entry, plugin_file, value):
+    report = RunReport()
+    with Output(entry.run_config, PluginConfiguration.load(plugin_file), entry.metadata) as output:
+        row = Record()
+        row.add("value", Value.String(str(value)))
+        output.write(row)
+        report.add_output_report(output.get_report())
+    return report
+
+
+class CollectorFixture(OgreBatchedPlugin):
+    def description(self):
+        return PluginDescription("CollectorFixture", "Fixture", accepts_recovered_registry=True)
+
+    def parse(self, entries, plugin_file):
+        entry = entries[0]
+        for _ in range(2):
+            key, = Registry.load(entry.file, "").glob_keys(r"\data-test")
+            value = key.value_data("dword")
+        return write_value(entry, plugin_file, value)
+
+
+class RegistryFileCopy(OgreBatchedPlugin):
+    def description(self):
+        return PluginDescription("RegistryFileCopy", "Fixture")
+
+    def parse(self, entries, plugin_file):
+        entry = entries[0]
+        value = int.from_bytes(Path(entry.file).read_bytes()[0x14cc:0x14d0], "little")
+        return write_value(entry, plugin_file, value)
+''')
+        self.addCleanup(sys.modules.pop, module.stem, None)
+        plugin_configs = {
+            "native": Path(__file__).resolve().parents[2]
+            / "dfir-ogre-plugin-windows/configuration/hive.xml",
+        }
+        for label, parser in (("external", "CollectorFixture"), ("raw", "RegistryFileCopy")):
+            config = root / f"{label}.xml"
+            config.write_text(
+                f'<plugin parser="{parser}" batch="true"><mapping data_type="value">'
+                '<fields><field input="value" parser="String"/></fields></mapping></plugin>'
+            )
+            plugin_configs[label] = config
+
+        for source_kind in ("folder", "orc"):
+            with self.subTest(source_kind=source_kind):
+                config = root / f"{source_kind}.yaml"
+                output = root / f"{source_kind}-out"
+                config.write_text(yaml.safe_dump({
+                    "plugin_prefixes": ["dfir_ogre_plugin_windows", "external_replay_"],
+                    "case": "test",
+                    "output_folder": str(output),
+                    "report_folder": str(root / "reports"),
+                    "temp_folder": str(root / "tmp"),
+                    "plugin_folder": str(root),
+                    "mapping": [
+                        {
+                            "archive_file_pattern": r"^hives/SYSTEM$",
+                            "plugin_file": str(plugin_config),
+                            "mapping_label": label,
+                            "output": ["json"],
+                        }
+                        for label, plugin_config in plugin_configs.items()
+                    ],
+                    "output": {"json": {
+                        "type": "file",
+                        "format": "jsonl",
+                        "date_format": "iso",
+                        "output_folder": "$output_folder",
+                        "base_file_name": "$file_name-$mapping_label",
+                    }},
+                }))
+
+                with patch.object(sys, "path", [str(root), *sys.path]):
+                    with self.assertLogs("ogre.run_preparation", level="INFO") as logs:
+                        if source_kind == "folder":
+                            prepared = prepare_folder_runs(
+                                str(config), str(source), "host"
+                            )
+                        else:
+                            prepared = prepare_runs(
+                                str(config), str(archive), None
+                            )
+
+                self.assertEqual(prepared.errors, [])
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("status=recovered entries=1", logs.output[0])
+                entry, = prepared.registry_replay
+                self.assertCountEqual(entry["mappings"], ["native", "external"])
+                self.assertEqual(entry["primary"]["member_path"], "hives/SYSTEM")
+                self.assertEqual(entry["logs"][0]["member_path"], "hives/SYSTEM.LOG1")
+
+                for run in prepared.runs.map.values():
+                    result = (
+                        run_batch_parser(run) if run.batch else run_parser(run.batch_entries[0], run)
+                    )
+                    self.assertFalse(result.last_error)
+                native_rows = [
+                    json.loads(row)
+                    for row in (output / "SYSTEM-native.hive.jsonl").read_text().splitlines()
+                ]
+                dword, = [
+                    row for row in native_rows
+                    if row["path"] == r"\data-test" and row.get("name") == "dword"
+                ]
+                self.assertEqual(int(dword["data"]), 42)
+                self.assertEqual(dword["ogre_md"]["archive_filename"], "hives/SYSTEM")
+                for label, expected in (("external", "42"), ("raw", "7")):
+                    row = json.loads((output / f"SYSTEM-{label}.value.jsonl").read_text())
+                    self.assertEqual(row["value"], expected)
+                    self.assertEqual(row["ogre_md"]["archive_filename"], "hives/SYSTEM")
+
+                config.write_text(config.read_text() + "\nregistry_replay: false\n")
+                with patch.object(sys, "path", [str(root), *sys.path]):
+                    if source_kind == "folder":
+                        disabled = prepare_folder_runs(str(config), str(source), "host")
+                    else:
+                        disabled = prepare_runs(str(config), str(archive), None)
+                self.assertIsNone(disabled.registry_replay)
+                for run in disabled.runs.map.values():
+                    for entry in run.batch_entries:
+                        self.assertEqual(Path(entry.file).read_bytes(), primary)
+
+        self.assertEqual(primary_path.read_bytes(), primary)
+        self.assertEqual(log_path.read_bytes(), log)

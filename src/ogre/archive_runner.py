@@ -28,6 +28,7 @@ def handle_orc_archive(args):
         global_vars,
         args.password,
         " ".join(sys.argv),
+        registry_replay=getattr(args, "registry_replay", None),
     )
 
 
@@ -37,12 +38,20 @@ def parse_archive(
     global_vars: dict[str, str],
     password: str | None,
     command_line: str,
+    *,
+    registry_replay: bool | None = None,
 ) -> ArchiveReport:
     logger.info(f"Unpacking archive '{archive}'")
 
     start_date = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    prepared_runs = prepare_runs(configuration, archive, password, global_vars)
-    archive_report = execute_prepared_runs(prepared_runs, command_line, start_date)
+    prepared_runs = prepare_runs(
+        configuration, archive, password, global_vars, registry_replay=registry_replay
+    )
+    try:
+        archive_report = execute_prepared_runs(prepared_runs, command_line, start_date)
+    except BaseException:
+        cleanup_prepared_run(prepared_runs)
+        raise
     report_name = f"report_{prepared_runs.computer}_{prepared_runs.orc_id}.json"
     write_report_and_cleanup(archive_report, prepared_runs, report_name)
     return archive_report
@@ -58,6 +67,7 @@ def execute_prepared_runs(
         prepared_runs.computer,
         prepared_runs.orc_id,
         prepared_runs.output_folder,
+        registry_replay=getattr(prepared_runs, "registry_replay", None),
     )
     for errors in prepared_runs.errors:
         logger.error(f"{errors}")
@@ -91,19 +101,24 @@ def execute_prepared_runs(
     return report_builder.get_report()
 
 
+def cleanup_prepared_run(prepared_runs: PrepareRunResult) -> None:
+    logger.info(f"Deleting temporary data: {prepared_runs.tmp_folder}")
+    shutil.rmtree(prepared_runs.tmp_folder, ignore_errors=True)
+
+
 def write_report_and_cleanup(
     report: ArchiveReport | dict[str, Any],
     prepared_runs: PrepareRunResult,
     report_name: str,
 ) -> str:
     """Write a report and remove only this run's generated temp child."""
-    json_str = json.dumps(report, cls=DataclassJSONEncoder)
-    os.makedirs(prepared_runs.report_folder, exist_ok=True)
-    report_file = os.path.join(prepared_runs.report_folder, report_name)
-    logger.info(f"Writing report: {report_file}")
-    with open(report_file, "w") as file:
-        _ = file.write(json_str)
-
-    logger.info(f"Deleting temporary data: {prepared_runs.tmp_folder}")
-    shutil.rmtree(prepared_runs.tmp_folder, ignore_errors=True)
+    try:
+        json_str = json.dumps(report, cls=DataclassJSONEncoder)
+        os.makedirs(prepared_runs.report_folder, exist_ok=True)
+        report_file = os.path.join(prepared_runs.report_folder, report_name)
+        logger.info(f"Writing report: {report_file}")
+        with open(report_file, "w") as file:
+            _ = file.write(json_str)
+    finally:
+        cleanup_prepared_run(prepared_runs)
     return report_file

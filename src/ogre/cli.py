@@ -94,6 +94,10 @@ def main() -> None:
         required=True,
         help="Path to the XML file that describes the plugin configuration. ",
     )
+    run.add_argument(
+        "--configuration",
+        help="Optional Ogre YAML file for the global registry replay setting.",
+    )
     _ = run.add_argument("--computer_name", required=True, help="Identifier of the machine where the input file comes from. This value is stored in the output metadata.")
     _ = run.add_argument("--output_folder", required=True, help="Destination directory where output will be written.")
     _ = run.add_argument(
@@ -167,6 +171,22 @@ def main() -> None:
     )
 
     timeline.set_defaults(func=handle_timeline)
+    for subcommand in (orc, folder, run, timeline):
+        replay = subcommand.add_mutually_exclusive_group()
+        replay.add_argument(
+            "--disable_registry_replay",
+            dest="registry_replay",
+            action="store_false",
+            default=None,
+            help="Disable replay of Windows Registry transaction logs for this run.",
+        )
+        replay.add_argument(
+            "--registry_replay",
+            dest="registry_replay",
+            action="store_true",
+            default=None,
+            help="Enable replay of Windows Registry transaction logs for this run.",
+        )
 
     # parse the provided arguments and launch function
     args = parser.parse_args()
@@ -246,6 +266,7 @@ def handle_timeline(args):
         global_vars,
         args.password,
         " ".join(sys.argv),
+        registry_replay=getattr(args, "registry_replay", None),
     )
 
     timeline_file = os.path.join(timeline_folder, f"{report.computer}.timeline.csv")

@@ -88,7 +88,7 @@ class TestFolderRunner(TempFolderTestCase):
         sibling.mkdir(parents=True)
         (sibling / "marker").write_text("keep")
 
-        with mock.patch("sys.argv", self._argv(root, config)):
+        with mock.patch("sys.argv", self._argv(root, config, "--disable_registry_replay")):
             cli.main()
 
         output_path = root.parent / "out" / "host.v2" / "logs" / "logs_a.test.jsonl"
@@ -105,11 +105,43 @@ class TestFolderRunner(TempFolderTestCase):
         self.assertEqual(report["summary"][0]["rows"], 1)
         self.assertEqual(report["extract_errors"], [])
         self.assertEqual(report["parsing_errors"], [])
+        self.assertNotIn("registry_replay", report)
+        self.assertNotIn("registry_replay_summary", report)
         UUID(report["run_id"])
         self.assertEqual(report_path.name, f"report_host.v2_{report['run_id']}.json")
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual((sibling / "marker").read_text(), "keep")
         self.assertFalse((root.parent / "tmp" / report["run_id"]).exists())
+
+    def test_default_replay_reports_zero_hives_for_non_registry_parser(self):
+        root = self._root()
+        config = self._config(root)
+
+        with mock.patch("sys.argv", self._argv(root, config)):
+            cli.main()
+
+        _, report = self._report(root)
+        self.assertEqual(report["registry_replay"], [])
+        self.assertEqual(
+            report["registry_replay_summary"],
+            {
+                "hives_evaluated": 0,
+                "total_preparation_ms": 0.0,
+                "total_engine_ms": 0.0,
+            },
+        )
+
+    def test_global_configuration_can_disable_registry_replay(self):
+        root = self._root()
+        config = Path(self._config(root))
+        config.write_text(config.read_text() + "\nregistry_replay: false\n")
+
+        with mock.patch("sys.argv", self._argv(root, str(config))):
+            cli.main()
+
+        _, report = self._report(root)
+        self.assertNotIn("registry_replay", report)
+        self.assertNotIn("registry_replay_summary", report)
 
     def test_no_match_writes_zero_result_report_and_returns_error(self):
         root = self._root()

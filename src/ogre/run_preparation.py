@@ -1,12 +1,14 @@
 import copy
 import importlib
+import logging
 import os
 import pkgutil
+import shutil
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import dateutil.parser
 import yaml
@@ -34,7 +36,17 @@ from .folder_input import (
     validate_concrete_folder_outputs,
     validate_folder_root,
 )
+from .logging import init_logger
 from .output_naming import OutputNameRegistry, expand_relative_path
+from .registry_replay import (
+    PreparedRegistryHive,
+    RegistryEvidence,
+    RegistryEvidenceIndex,
+    RegistryLogSelection,
+    prepare_registry_hive,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -182,6 +194,7 @@ class ParserSelection:
     parser: str
     module: str
     batch: bool
+    accepts_recovered_registry: bool = False
 
 
 class BatchEntryBuilder:
@@ -211,6 +224,7 @@ class BatchEntryBuilder:
         selection: ParserSelection,
         *,
         source_name: str | None = None,
+        effective_path: str | None = None,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
         output = []
@@ -253,7 +267,9 @@ class BatchEntryBuilder:
             if self.metadata_factory is not None
             else self._build_metadata(archive, file_mapping)
         )
-        entry = BatchEntry(os.path.abspath(file_mapping.file), run_config, metadata)
+        entry = BatchEntry(
+            os.path.abspath(effective_path or file_mapping.file), run_config, metadata
+        )
         if self.name_registry is not None:
             self._pending_output_refresh.append(
                 (entry, output, mapping.force_nake_case, params)
@@ -291,6 +307,7 @@ class PluginDefinition:
     parser_name: str
     module: str
     batch: bool
+    accepts_recovered_registry: bool = False
 
     @property
     def module_name(self) -> str:
@@ -362,6 +379,52 @@ class ArchivePlanResult:
     runs: RunConfigGrouper
     errors: list[str]
     last_archive: str
+    registry_replay: list[dict[str, Any]] | None = None
+
+
+class RegistryReplayPreparation:
+    """Prepare selected registry hives once and track their consuming mappings."""
+
+    def __init__(self, work_dir: Path):
+        self.work_dir = work_dir
+        self._prepared: dict[
+            tuple[str, str, str | None, str], PreparedRegistryHive | None
+        ] = {}
+
+    def path_for(
+        self,
+        primary: RegistryEvidence,
+        select_logs: Callable[[], RegistryLogSelection],
+        mapping_label: str,
+    ) -> Path:
+        identity = primary.identity
+        if identity not in self._prepared:
+            prepared = prepare_registry_hive(primary, select_logs, self.work_dir)
+            self._prepared[identity] = prepared
+            if prepared is not None:
+                report = prepared.report
+                report["mappings"] = []
+                logger.info(
+                    "Registry replay hive=%r volume=%r snapshot=%r "
+                    "status=%s entries=%d reason=%s preparation_ms=%.3f",
+                    primary.original_path or primary.member_path,
+                    primary.volume_id,
+                    primary.snapshot_id,
+                    report["status"],
+                    report["entries_applied"],
+                    report.get("reason") or "-",
+                    report["preparation_ms"],
+                )
+        prepared = self._prepared[identity]
+        if prepared is None:
+            return primary.path
+        mappings = prepared.report["mappings"]
+        if mapping_label not in mappings:
+            mappings.append(mapping_label)
+        return prepared.effective_path
+
+    def reports(self) -> list[dict[str, Any]]:
+        return [result.report for result in self._prepared.values() if result is not None]
 
 
 class MappingRunPlanner:
@@ -374,12 +437,15 @@ class MappingRunPlanner:
         resolver: VariableResolver,
         builder: BatchEntryBuilder,
         load_parser: Callable[[str], tuple[str, bool]],
+        *,
+        registry_replay: RegistryReplayPreparation | None = None,
     ):
         self.configuration = configuration
         self.parsers = parsers
         self.resolver = resolver
         self.builder = builder
         self.load_parser = load_parser
+        self.registry_replay = registry_replay
 
     def add_source(
         self,
@@ -388,6 +454,7 @@ class MappingRunPlanner:
         runs: RunConfigGrouper,
         *,
         source_name: str | None = None,
+        registry_evidence: RegistryEvidenceIndex | None = None,
     ) -> None:
         archive_outputs = {
             name: self.resolver.resolve_archive_output(
@@ -411,13 +478,30 @@ class MappingRunPlanner:
                 parser_name,
                 parser_definition.module,
                 is_batched,
+                parser_definition.accepts_recovered_registry,
             )
+            effective_path = None
+            if (
+                selection.accepts_recovered_registry
+                and self.registry_replay is not None
+                and registry_evidence is not None
+                and file_mapping.registry_evidence is not None
+            ):
+                primary = file_mapping.registry_evidence
+                effective_path = str(
+                    self.registry_replay.path_for(
+                        primary,
+                        lambda: registry_evidence.select(primary),
+                        mapping.mapping_label,
+                    )
+                )
             batch_entry = self.builder.build(
                 source,
                 archive_outputs,
                 file_mapping,
                 selection,
                 source_name=source_name,
+                effective_path=effective_path,
             )
             runs.add(
                 batch_entry,
@@ -438,11 +522,10 @@ class ArchiveRunPlanner:
         password: str | None,
         parsers: dict[str, PluginDefinition],
         resolver: VariableResolver,
-        unpack: Callable[
-            [str, str | None, str | None, list[Mapping], str],
-            UnpackResult,
-        ] = unpack_dfir_orc,
+        unpack: Callable[..., UnpackResult] = unpack_dfir_orc,
         load_parser: Callable[[str], tuple[str, bool]] | None = None,
+        *,
+        registry_replay: bool = False,
     ):
         self.configuration = configuration
         self.outcome = outcome
@@ -451,6 +534,7 @@ class ArchiveRunPlanner:
         self.resolver = resolver
         self.unpack = unpack
         self.load_parser = load_parser
+        self.registry_replay = registry_replay
 
     def plan(self) -> ArchivePlanResult:
         if self.load_parser is None:
@@ -465,14 +549,24 @@ class ArchiveRunPlanner:
             self.resolver,
             name_registry=OutputNameRegistry(),
         )
+        replay_preparation = (
+            RegistryReplayPreparation(Path(self.configuration.temp_folder))
+            if self.registry_replay
+            else None
+        )
         mapping_planner = MappingRunPlanner(
             self.configuration,
             self.parsers,
             self.resolver,
             builder,
             self.load_parser,
+            registry_replay=replay_preparation,
         )
 
+        build_inventory = self.registry_replay and any(
+            parser.accepts_recovered_registry for parser in self.parsers.values()
+        )
+        unpack_options = {"registry_replay": True} if build_inventory else {}
         for archive in self.outcome.archives:
             last_archive = archive
             unpacked = self.unpack(
@@ -481,12 +575,23 @@ class ArchiveRunPlanner:
                 self.configuration.inner_archive_password,
                 self.configuration.mapping,
                 self.configuration.temp_folder,
+                **unpack_options,
             )
             errors.extend(unpacked.errors)
-            mapping_planner.add_source(archive, unpacked.valid_mapping, grouper)
+            mapping_planner.add_source(
+                archive,
+                unpacked.valid_mapping,
+                grouper,
+                registry_evidence=unpacked.registry_evidence,
+            )
 
         builder.finalize_output_names()
-        return ArchivePlanResult(grouper, errors, last_archive)
+        return ArchivePlanResult(
+            grouper,
+            errors,
+            last_archive,
+            replay_preparation.reports() if replay_preparation is not None else None,
+        )
 
 
 def load_config(
@@ -547,25 +652,22 @@ def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
 
     parser_dict: dict[str, PluginDefinition] = {}
 
-    for parser in OgrePlugin.__subclasses__():
-        module_name = parser.__module__
-        parser_name = parser().description().get_command()
-        entry = parser_dict.get(parser_name)
-        if entry:
-            raise KeyError(
-                f"Parser name: '{parser_name}' from module: '{module_name}' is already defined in module: '{entry}'"
+    for base_class, batch in ((OgrePlugin, False), (OgreBatchedPlugin, True)):
+        for parser in base_class.__subclasses__():
+            module_name = parser.__module__
+            description = parser().description()
+            parser_name = description.get_command()
+            entry = parser_dict.get(parser_name)
+            if entry:
+                raise KeyError(
+                    f"Parser name: '{parser_name}' from module: '{module_name}' is already defined in module: '{entry}'"
+                )
+            parser_dict[parser_name] = PluginDefinition(
+                parser_name,
+                module_name,
+                batch,
+                getattr(description, "accepts_recovered_registry", False) is True,
             )
-        parser_dict[parser_name] = PluginDefinition(parser_name, module_name, False)
-
-    for parser in OgreBatchedPlugin.__subclasses__():
-        module_name = parser.__module__
-        parser_name = parser().description().get_command()
-        entry = parser_dict.get(parser_name)
-        if entry:
-            raise KeyError(
-                f"Parser name: '{parser_name}' from module: '{module_name}' is already defined in module: '{entry}'"
-            )
-        parser_dict[parser_name] = PluginDefinition(parser_name, module_name, True)
 
     return parser_dict
 
@@ -582,6 +684,7 @@ class PrepareRunResult:
     tmp_folder: str
     source_folder: str | None = None
     run_id: str | None = None
+    registry_replay: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -624,8 +727,12 @@ def prepare_runs(
     archive: str,
     password: str | None,
     global_var: dict[str, str] | None = None,
+    *,
+    registry_replay: bool | None = None,
 ) -> PrepareRunResult:
     context = RunPreparationContext.load(conf_file, archive, password, global_var)
+    if registry_replay is None:
+        registry_replay = context.configuration.registry_replay
     resolver = VariableResolver(context.configuration, context.outcome)
     report_folder = resolver.resolve_report_folder()
     planner = ArchiveRunPlanner(
@@ -635,8 +742,14 @@ def prepare_runs(
         parsers=context.parsers,
         resolver=resolver,
         load_parser=load_plugin_parser,
+        registry_replay=registry_replay,
     )
-    plan = planner.plan()
+    try:
+        plan = planner.plan()
+    except BaseException:
+        if registry_replay:
+            shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
+        raise
     return PrepareRunResult(
         plan.last_archive,
         plan.runs,
@@ -646,6 +759,7 @@ def prepare_runs(
         context.configuration.output_folder,
         report_folder,
         context.configuration.temp_folder,
+        registry_replay=plan.registry_replay,
     )
 
 
@@ -656,6 +770,7 @@ def prepare_folder_runs(
     global_var: dict[str, str] | None = None,
     *,
     started_at: datetime | None = None,
+    registry_replay: bool | None = None,
 ) -> PrepareRunResult:
     root = validate_folder_root(folder)
     effective_computer = root.name if computer_name is None else computer_name
@@ -669,13 +784,22 @@ def prepare_folder_runs(
         raise ValueError("Computer name must be one nonempty path component")
 
     configuration, parsers = load_config(conf_file, dict(global_var or {}))
+    if registry_replay is None:
+        registry_replay = configuration.registry_replay
     run_date = started_at if started_at is not None else datetime.now(timezone.utc)
     resolver = VariableResolver(
         configuration, RunVariables(effective_computer, run_date, None)
     )
     report_folder = resolver.resolve_report_folder()
     exclusions = plan_folder_exclusions(root, configuration, resolver, conf_file)
-    scanned = scan_folder(root, configuration.mapping, exclusions)
+    if registry_replay:
+        init_logger(conf_file)
+    build_inventory = registry_replay and any(
+        parser.accepts_recovered_registry for parser in parsers.values()
+    )
+    scanned = scan_folder(
+        root, configuration.mapping, exclusions, registry_replay=build_inventory
+    )
     errors = list(scanned.errors)
     if not scanned.valid_mapping:
         errors.append(f"No files matched mapping rules in folder '{root}'")
@@ -695,18 +819,33 @@ def prepare_folder_runs(
         metadata_factory=folder_metadata,
         name_registry=OutputNameRegistry(),
     )
+    replay_preparation = (
+        RegistryReplayPreparation(Path(configuration.temp_folder))
+        if registry_replay
+        else None
+    )
     mapping_planner = MappingRunPlanner(
         configuration,
         parsers,
         resolver,
         builder,
         load_plugin_parser,
+        registry_replay=replay_preparation,
     )
-    mapping_planner.add_source(
-        str(root), scanned.valid_mapping, runs, source_name=root.name
-    )
-    builder.finalize_output_names()
-    validate_concrete_folder_outputs(root, runs, exclusions)
+    try:
+        mapping_planner.add_source(
+            str(root),
+            scanned.valid_mapping,
+            runs,
+            source_name=root.name,
+            registry_evidence=scanned.registry_evidence,
+        )
+        builder.finalize_output_names()
+        validate_concrete_folder_outputs(root, runs, exclusions)
+    except BaseException:
+        if registry_replay:
+            shutil.rmtree(configuration.temp_folder, ignore_errors=True)
+        raise
 
     return PrepareRunResult(
         None,
@@ -719,4 +858,5 @@ def prepare_folder_runs(
         configuration.temp_folder,
         str(root),
         Path(configuration.temp_folder).name,
+        replay_preparation.reports() if replay_preparation is not None else None,
     )

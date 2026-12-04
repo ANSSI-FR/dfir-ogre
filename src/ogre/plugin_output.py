@@ -53,6 +53,7 @@ def _render_name(template: str, variables: dict[str, str]) -> str:
 class PluginOutputPlan:
     output: OutputConfiguration
     files: tuple[Path, ...]
+    registry_replay_file: Path | None = None
 
     def as_dict(self, parser: str, input_file: str) -> dict:
         output = self.output
@@ -74,7 +75,9 @@ class PluginOutputPlan:
         }
 
 
-def plan_plugin_output(args, root, parser: str) -> PluginOutputPlan:
+def plan_plugin_output(
+    args, root, parser: str, *, registry_replay: bool = False
+) -> PluginOutputPlan:
     if not Path(args.filename).is_file():
         raise ValueError(f"Input file does not exist or is not a file: {args.filename}")
 
@@ -129,6 +132,10 @@ def plan_plugin_output(args, root, parser: str) -> PluginOutputPlan:
             files.extend(
                 folder / f"{base_name}.{name}.tl.{extension}" for name in data_types
             )
+    registry_replay_file = None
+    if registry_replay:
+        registry_replay_file = folder / f"{base_name}.registry-replay.json"
+        files.append(registry_replay_file)
     if len(set(files)) != len(files):
         raise ValueError("Data and timeline output filenames collide")
     for path in (folder, *folder.parents):
@@ -137,4 +144,4 @@ def plan_plugin_output(args, root, parser: str) -> PluginOutputPlan:
     for path in files:
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"Output already exists: {path}")
-    return PluginOutputPlan(output, tuple(files))
+    return PluginOutputPlan(output, tuple(files), registry_replay_file)

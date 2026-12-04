@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from ogre import archive_runner
+from ogre import archive_runner, cli
 from ogre.parser_results import create_run_result
+from ogre.reports import DataclassJSONEncoder
 from ogre.run_preparation import OgreRunConfiguration, PrepareRunResult, RunConfigGrouper
 
 from .hardening_helpers import TempFolderTestCase
@@ -68,6 +70,26 @@ class TestSharedRunner(TempFolderTestCase):
         self.assertEqual(len(report.parsing_errors), 1)
         self.assertIn("bad row", report.parsing_errors[0])
 
+    def test_replay_report_totals_are_available_without_workers(self):
+        prepared = self._prepared()
+        prepared.registry_replay = [
+            {"preparation_ms": 25.0, "engine_ms": 10.0, "mappings": ["a", "b"]},
+            {"preparation_ms": 7.0, "engine_ms": 0.0, "mappings": ["a"]},
+        ]
+
+        report = archive_runner.execute_prepared_runs(prepared, "ogre orc", "start")
+        data = json.loads(json.dumps(report, cls=DataclassJSONEncoder))
+
+        self.assertEqual(data["registry_replay"], prepared.registry_replay)
+        self.assertEqual(
+            data["registry_replay_summary"],
+            {
+                "hives_evaluated": 2,
+                "total_preparation_ms": 32.0,
+                "total_engine_ms": 10.0,
+            },
+        )
+
     def test_report_writer_removes_only_generated_temp_child(self):
         from ogre.archive_runner import write_report_and_cleanup
 
@@ -88,6 +110,46 @@ class TestSharedRunner(TempFolderTestCase):
         self.assertFalse(temp_child.exists())
         self.assertTrue(sibling.exists())
 
+    def test_interrupted_archive_parse_removes_its_replay_workspace(self):
+        prepared = self._prepared(orc_id="orc-1")
+        temp_child = Path(prepared.tmp_folder)
+        temp_child.mkdir(parents=True)
+        (temp_child / "SYSTEM").write_bytes(b"recovered copy")
+
+        with (
+            mock.patch("ogre.archive_runner.prepare_runs", return_value=prepared),
+            mock.patch("ogre.archive_runner.execute_prepared_runs", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            archive_runner.parse_archive(
+                "config.yaml", "main.7z", {}, None, "dfir-ogre orc", registry_replay=True
+            )
+
+        self.assertFalse(temp_child.exists())
+
+    def test_timeline_enables_replay_during_archive_parsing(self):
+        root = Path(self.temp_folder)
+        config = root / "config.yaml"
+        config.write_text(json.dumps({
+            "output_folder": str(root / "extracted"),
+            "temp_folder": str(root / "temp"),
+        }))
+        timeline = root / "timeline"
+        argv = [
+            "dfir-ogre", "timeline", "--archive", "collection.7z", "--configuration",
+            str(config), "--timeline_folder", str(timeline), "--registry_replay",
+        ]
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch("ogre.cli._parse_archive", return_value=SimpleNamespace(computer="host")) as parse,
+            mock.patch("ogre.cli.build_timeline") as build,
+        ):
+            cli.main()
+
+        self.assertTrue(parse.call_args.kwargs["registry_replay"])
+        self.assertEqual(parse.call_args.args[2]["report_folder"], str(timeline))
+        self.assertEqual(build.call_args.args[1], str(timeline / "host.timeline.csv"))
+
     def test_archive_wrapper_keeps_existing_filename_and_json_fields(self):
         prepared = self._prepared(orc_id="orc-1")
         prepared.archive = "main.7z"
@@ -106,3 +168,5 @@ class TestSharedRunner(TempFolderTestCase):
         self.assertEqual(report_json["orc_id"], "orc-1")
         self.assertNotIn("source_folder", report_json)
         self.assertNotIn("run_id", report_json)
+        self.assertNotIn("registry_replay", report_json)
+        self.assertNotIn("registry_replay_summary", report_json)

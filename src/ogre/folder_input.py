@@ -3,6 +3,7 @@
 import csv
 import os
 import re
+from collections import defaultdict
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Sequence
 
@@ -17,7 +18,9 @@ from .orc_mapping import (
     build_original_lookup,
     compile_mapping_pattern,
     read_getthis_mappings,
+    registry_evidence_for_member,
 )
+from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
 
 if TYPE_CHECKING:
     from .run_preparation import RunConfigGrouper, VariableResolver
@@ -152,7 +155,9 @@ def validate_concrete_folder_outputs(
 
 
 def _folder_originals(
-    root: Path, files: Sequence[Path], errors: list[str]
+    root: Path, files: Sequence[Path], errors: list[str],
+    evidence_rows: dict[str, list[OriginalNameMapping]] | None = None,
+    unreadable_indexes: set[PurePosixPath] | None = None,
 ) -> tuple[dict[str, list[OriginalNameMapping]], set[str]]:
     available = {path.relative_to(root).as_posix() for path in files}
     originals: dict[str, list[OriginalNameMapping]] = {}
@@ -162,14 +167,25 @@ def _folder_originals(
     for index in files:
         if index.name.casefold() != FILE_NAME_MAPPING.casefold():
             continue
+        relative = index.relative_to(root).as_posix()
+        parent = PurePosixPath(relative).parent
         try:
             loaded = read_getthis_mappings(
-                index, str(index), index.parent.relative_to(root).as_posix()
+                index, str(index), parent.as_posix(), index_member=relative,
+                registry_replay=evidence_rows is not None,
             )
         except (OSError, ValueError, csv.Error) as error:
             errors.append(f"Cannot read '{index}': {error}")
+            if unreadable_indexes is not None:
+                unreadable_indexes.add(parent)
             continue
         errors.extend(loaded.errors)
+        if loaded.errors and unreadable_indexes is not None:
+            unreadable_indexes.add(parent)
+        if evidence_rows is not None:
+            for original in loaded.evidence_mapping:
+                if original.sample_name in available:
+                    evidence_rows[original.sample_name].append(original)
         for original in loaded.name_mapping:
             sample = original.sample_name
             if sample not in available:
@@ -197,7 +213,8 @@ def _folder_originals(
 
 
 def scan_folder(
-    root: Path, mappings: Sequence[Mapping], exclusions: Sequence[Path]
+    root: Path, mappings: Sequence[Mapping], exclusions: Sequence[Path], *,
+    registry_replay: bool = False,
 ) -> UnpackResult:
     """Snapshot regular files without following links, then apply mapping regexes."""
     patterns = [
@@ -212,6 +229,7 @@ def scan_folder(
     ]
     errors: list[str] = []
     files: list[Path] = []
+    unreadable_indexes: set[PurePosixPath] = set()
 
     def excluded(path: Path) -> bool:
         return any(path == area or area in path.parents for area in exclusions)
@@ -232,6 +250,8 @@ def scan_folder(
                 continue
             try:
                 if entry.is_symlink():
+                    if registry_replay and entry.name.casefold() == FILE_NAME_MAPPING.casefold():
+                        unreadable_indexes.add(PurePosixPath(directory.relative_to(root).as_posix()))
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     collect(path)
@@ -242,7 +262,11 @@ def scan_folder(
 
     collect(root)
     files.sort(key=lambda path: path.relative_to(root).as_posix())
-    originals, ambiguous = _folder_originals(root, files, errors)
+    evidence_rows = defaultdict(list) if registry_replay else None
+    registry_inventory = RegistryEvidenceIndex() if registry_replay else None
+    originals, ambiguous = _folder_originals(
+        root, files, errors, evidence_rows, unreadable_indexes if registry_replay else None,
+    )
     preferred = build_original_lookup(
         [original for group in originals.values() for original in group]
     )
@@ -252,6 +276,22 @@ def scan_folder(
         parent = PurePosixPath(relative).parent.as_posix()
         if parent == ".":
             parent = ""
+        primary = None
+        if registry_inventory is not None:
+            rows = evidence_rows.get(relative, ())
+            blocked = not rows and any(
+                parent in unreadable_indexes for parent in PurePosixPath(relative).parents
+            )
+            evidence = registry_evidence_for_member(
+                RegistryEvidence(
+                    source, "folder", str(root), None, None, relative, root=root,
+                    provenance_error="incomplete_provenance" if blocked else None,
+                ),
+                rows,
+            )
+            for candidate in evidence:
+                registry_inventory.add(candidate)
+            primary = evidence[0]
         for mapping, pattern in patterns:
             candidates = (
                 originals.get(relative, [])
@@ -288,6 +328,7 @@ def scan_folder(
                         vss=original.vss if original else None,
                         error=None,
                         relative_path=parent,
+                        registry_evidence=primary,
                     )
                 )
-    return UnpackResult(selected, errors)
+    return UnpackResult(selected, errors, registry_inventory)

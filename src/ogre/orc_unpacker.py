@@ -1,7 +1,11 @@
+import hashlib
 import logging
 import os
+import tempfile
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Collection, Dict, List, Optional
+from typing import Collection, Dict, List, Optional, Sequence
 
 import py7zr
 from dfir_ogre_common import FilesToExtract, extract_7z_file, extract_7z_files
@@ -20,8 +24,10 @@ from .orc_mapping import (
     compile_mapping_pattern,
     partition_mappings,
     read_getthis_mappings,
+    registry_evidence_for_member,
     source_relative_parent,
 )
+from .registry_replay import RegistryEvidence, RegistryEvidenceIndex, RegistryInputError
 from .sevenzip_rename_factory import (
     MAX_FILE_NAME_BYTE_LENGTH,
     need_rename,
@@ -82,12 +88,165 @@ def _inner_archive_extract_folder(archive: str, extraction_root: str) -> str:
     )
 
 
+def _registry_member_path(member: str) -> str:
+    parts = _archive_member_parts(member)
+    if any(":" in part or part.endswith((".", " ")) for part in parts):
+        raise UnsafeArchivePathError(f"Unsafe archive member path '{member}'")
+    return PurePosixPath(*parts).as_posix()
+
+
+def _archive_signature(path: str) -> tuple[int, ...]:
+    metadata = os.stat(path)
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
+
+
+def _registry_log_extractor(
+    archive: str, password: str | None, archive_signature: tuple[int, ...],
+    extraction_root: str,
+):
+    extracted: dict[Path, tuple[int, ...]] = {}
+
+    def extract(evidence: Sequence[RegistryEvidence]) -> None:
+        if _archive_signature(archive) != archive_signature:
+            raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+        pending = []
+        for log in evidence:
+            target = log.path
+            target_name = target.relative_to(extraction_root).as_posix()
+            try:
+                _safe_archive_member_path(target_name, extraction_root)
+                if target.resolve() != target:
+                    raise UnsafeArchivePathError(f"Registry log extraction path traverses a link: {target_name}")
+            except (UnsafeArchivePathError, RuntimeError) as error:
+                raise RegistryInputError("input_changed", str(error)) from error
+            if os.path.lexists(target):
+                if target not in extracted or _archive_signature(str(target)) != extracted[target]:
+                    raise RegistryInputError("ambiguous", f"Registry log extraction target already exists: {target_name}")
+            else:
+                pending.append((log, target_name))
+        if not pending:
+            return
+
+        try:
+            os.makedirs(extraction_root, exist_ok=True)
+            first, target_name = pending[0]
+            if len(pending) == 1 and first.member_path == target_name:
+                extract_7z_file(archive, first.member_path, extraction_root, password)
+            else:
+                selected = FilesToExtract()
+                for log, target_name in pending:
+                    selected.add(log.member_path, target_name)
+                extract_7z_files(archive, selected, extraction_root, password)
+            if _archive_signature(archive) != archive_signature:
+                raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+            extracted.update({log.path: _archive_signature(str(log.path)) for log, _ in pending})
+        except Exception as error:
+            for log, _ in pending:
+                log.path.unlink(missing_ok=True)
+            if isinstance(error, RegistryInputError):
+                raise
+            raise RegistryInputError("io_error", f"Cannot extract registry logs from '{archive}': {error}") from error
+
+    return extract
+
+
+class _RegistryArchiveInventory:
+    def __init__(
+        self, source: str, source_signature: tuple[int, ...], extraction_root: str,
+        nested_members: dict[str, str],
+    ):
+        self.source = source
+        self.source_signature = source_signature
+        self.extraction_root = extraction_root
+        self.nested_members = nested_members
+        self.index = RegistryEvidenceIndex()
+        self.by_destination: dict[tuple[Path, str], RegistryEvidence] = {}
+        self.signatures = {source: source_signature}
+
+    def collect(
+        self, archive: str, password: str | None, archive_signature: tuple[int, ...],
+        members, rows: list[OriginalNameMapping], unreadable: set[PurePosixPath],
+    ) -> None:
+        container = self.nested_members.get(archive)
+        if container is None:
+            content_root = os.path.join(self.extraction_root, ".files")
+            log_root = os.path.join(self.extraction_root, ".registry-logs", ".files")
+        else:
+            content_root = _inner_archive_extract_folder(archive, self.extraction_root)
+            log_root = _safe_archive_member_path(
+                container, os.path.join(self.extraction_root, ".registry-logs", ".contents"),
+            )
+            self.signatures[archive] = archive_signature
+
+        destinations: Counter[str] = Counter()
+        available = []
+        for member in members:
+            try:
+                name = _registry_member_path(member.filename)
+                target = rename_file(name) if need_rename(name) else name
+            except UnsafeArchivePathError:
+                continue
+            destinations[os.path.normcase(target)] += 1
+            available.append((member, name, target))
+        by_sample = defaultdict(list)
+        for row in rows:
+            by_sample[row.sample_name].append(row)
+        extract_logs = _registry_log_extractor(archive, password, archive_signature, log_root)
+
+        for member, name, target in available:
+            raw_member = member.filename
+            evidence_rows = by_sample.get(name, ())
+            reason = None
+            if destinations[os.path.normcase(target)] > 1:
+                reason = "ambiguous"
+            elif not member.is_file or member.uncompressed is None or member.uncompressed < 0:
+                reason = "io_error"
+            elif not evidence_rows and any(parent in unreadable for parent in PurePosixPath(name).parents):
+                reason = "incomplete_provenance"
+            basename = target if container is not None else name
+            path = Path(content_root, *PurePosixPath(basename).parts)
+            evidence = registry_evidence_for_member(
+                RegistryEvidence(
+                    path, "orc", self.source, container, None, raw_member,
+                    root=Path(self.extraction_root), provenance_error=reason,
+                ),
+                evidence_rows,
+            )
+            self.by_destination.setdefault((path, name), evidence[0])
+            for candidate in evidence:
+                if not candidate.log_candidate:
+                    continue
+                destination = Path(log_root, *PurePosixPath(target).parts)
+                self.index.add(replace(
+                    candidate, path=destination, declared_size=member.uncompressed,
+                    extract=extract_logs,
+                ))
+
+    def attach(self, mappings: list[FileMapping]) -> None:
+        changed = set()
+        for archive, signature in self.signatures.items():
+            try:
+                unchanged = _archive_signature(archive) == signature
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                changed.add(self.nested_members.get(archive))
+        for mapping in mappings:
+            name = PurePosixPath(mapping.archive_file.replace("\\", "/")).as_posix()
+            mapping.registry_evidence = self.by_destination.get((Path(mapping.file), name))
+            evidence = mapping.registry_evidence
+            if evidence and (None in changed or evidence.container_member in changed):
+                mapping.registry_evidence = replace(evidence, provenance_error="input_changed")
+
+
 def unpack_dfir_orc(
     archive: str,
     password: Optional[str],
     inner_archive_password: Optional[str],
     mapping: Collection[Mapping],
     temp_folder: str,
+    *,
+    registry_replay: bool = False,
 ) -> UnpackResult:
     """
     Selectively extract files from a 7z archive based on mapping rules.
@@ -121,13 +280,21 @@ def unpack_dfir_orc(
         return UnpackResult([], [f"'{archive}' is not a 7z file"])
 
     archive_name = Path(archive).stem
-    archive_extract_folder = os.path.join(temp_folder, archive_name)
-    os.makedirs(archive_extract_folder, exist_ok=True)
+    if registry_replay:
+        archive = str(Path(archive).resolve())
+        source_hash = hashlib.sha256(os.fsencode(archive)).hexdigest()[:16]
+        archive_extract_folder = tempfile.mkdtemp(
+            prefix=f"registry-orc-{source_hash}-", dir=Path(temp_folder).resolve(),
+        )
+    else:
+        archive_extract_folder = os.path.join(temp_folder, archive_name)
+        os.makedirs(archive_extract_folder, exist_ok=True)
 
     # Extract nested archives (sub-archives) from the main archive
     try:
+        source_signature = _archive_signature(archive) if registry_replay else None
         sub_archives_list = _extract_nested_archives(
-            archive, password, archive_extract_folder
+            archive, password, archive_extract_folder, registry_replay=registry_replay,
         )
     except Exception as e:
         return UnpackResult(
@@ -138,16 +305,25 @@ def unpack_dfir_orc(
         )
     errors: List[str] = []
     sub_archives = []
+    nested_members = {}
 
     for sub_archive in sub_archives_list:
         if sub_archive.error:
             errors.append(sub_archive.error)
         else:
             sub_archives.append(sub_archive.path)
+            if registry_replay:
+                nested_members[sub_archive.path] = sub_archive.member
+
+    registry_inventory = (
+        _RegistryArchiveInventory(archive, source_signature, archive_extract_folder, nested_members)
+        if registry_replay else None
+    )
 
     # Build file mapping for original files in the archive
     original_files = _build_file_mapping(
-        archive, sub_archives, inner_archive_password, archive_extract_folder
+        archive, sub_archives, inner_archive_password, archive_extract_folder,
+        registry_inventory=registry_inventory, main_password=password,
     )
     errors = errors + original_files.errors
 
@@ -199,10 +375,12 @@ def unpack_dfir_orc(
         )
      # Combine valid mappings from both strategies
     valid_map = valid_archive_mapping + valid_original_mapping
-    return UnpackResult(valid_map, errors)
+    if registry_inventory is not None:
+        registry_inventory.attach(valid_map)
+    return UnpackResult(valid_map, errors, registry_inventory.index if registry_inventory else None)
 
 def _extract_nested_archives(
-    archive: str, password: Optional[str], temp_folder: str
+    archive: str, password: Optional[str], temp_folder: str, *, registry_replay: bool = False,
 ) -> List[NestedArchive]:
     """
     Extracts nested 7z archives from the main archive and returns their file paths.
@@ -220,10 +398,28 @@ def _extract_nested_archives(
     files_to_extract = []
     inner_archive_path = []
     with py7zr.SevenZipFile(archive, password=password) as file7z:
-        file_list = file7z.getnames()
-        for file in file_list:
-            if file.lower().endswith(".7z"):
-                files_to_extract.append(file)
+        if registry_replay:
+            nested = []
+            for member in file7z.files:
+                file = member.filename
+                if not file.lower().endswith(".7z"):
+                    continue
+                try:
+                    name = _registry_member_path(file)
+                    if not member.is_file:
+                        raise UnsafeArchivePathError(f"Nested archive member '{file}' is not a regular file")
+                except UnsafeArchivePathError as error:
+                    inner_archive_path.append(NestedArchive("", str(error)))
+                    continue
+                nested.append((file, os.path.normcase(name)))
+            counts = Counter(name for _, name in nested)
+            for file, name in nested:
+                if counts[name] > 1:
+                    inner_archive_path.append(NestedArchive("", f"Ambiguous nested archive member '{file}'"))
+                else:
+                    files_to_extract.append(file)
+        else:
+            files_to_extract = [file for file in file7z.getnames() if file.lower().endswith(".7z")]
 
     # extract inner archive one by one to avoid errors
     for file in files_to_extract:
@@ -234,7 +430,7 @@ def _extract_nested_archives(
             continue
         try:
             extract_7z_file(archive, file, inner_archive_folder, password)
-            inner_archive_path.append(NestedArchive(inner_file, None))
+            inner_archive_path.append(NestedArchive(inner_file, None, file if registry_replay else None))
         except Exception as e:
             error = f"An error occured while extracting inner_archive:'{file}' from archive:'{archive}' , target: '{inner_file}', error:'{e}'"
             inner_archive_path.append(NestedArchive(inner_file, error))
@@ -246,6 +442,9 @@ def _build_file_mapping(
     sub_archives: Collection[str],
     password: Optional[str],
     temp_folder: str,
+    *,
+    registry_inventory: _RegistryArchiveInventory | None = None,
+    main_password: str | None = None,
 ) -> OriginalFileMappingResult:
     """
     Read collection CSVs at any depth in each sub-archive.
@@ -264,29 +463,57 @@ def _build_file_mapping(
     """
     mapping: List[OriginalNameMapping] = []
     errors = []
-    for archive in sub_archives:
+    archives = [*sub_archives, main_archive] if registry_inventory is not None else sub_archives
+    for archive in archives:
+        is_main = archive == main_archive
+        archive_password = main_password if is_main else password
+        inner_folder = (
+            os.path.join(temp_folder, ".files") if is_main else _inner_archive_extract_folder(archive, temp_folder)
+        )
+        rows: list[OriginalNameMapping] = []
+        unreadable: set[PurePosixPath] = set()
         try:
-            with py7zr.SevenZipFile(archive, password=password) as file7z:
-                file_list = file7z.getnames()
+            signature = _archive_signature(archive) if registry_inventory is not None else None
+            with py7zr.SevenZipFile(archive, password=archive_password) as file7z:
+                archive_members = list(file7z.files) if registry_inventory is not None else None
+                if archive_members is None:
+                    file_list = file7z.getnames()
+                else:
+                    file_list = [member.filename for member in archive_members]
+                    regular = {member.filename for member in archive_members if member.is_file}
+                    counts = Counter(os.path.normcase(PurePosixPath(
+                        member.replace("\\", "/")
+                    ).as_posix()) for member in file_list)
                 for file in file_list:
                     normalized = PurePosixPath(file.replace("\\", "/"))
                     if normalized.name.casefold() != FILE_NAME_MAPPING.casefold():
                         continue
                     try:
-                        inner_folder = _inner_archive_extract_folder(archive, temp_folder)
                         get_this_file = _safe_archive_member_path(file, inner_folder)
+                        if registry_inventory is not None:
+                            name = _registry_member_path(file)
+                            if file not in regular or counts[os.path.normcase(name)] > 1:
+                                raise UnsafeArchivePathError(f"GetThis member '{file}' is not a unique regular file")
                         file7z.reset()
                         file7z.extract(inner_folder, [file])
                         loaded = read_getthis_mappings(
-                            get_this_file, archive, normalized.parent.as_posix()
+                            get_this_file, archive, normalized.parent.as_posix(),
+                            index_member=file, registry_replay=registry_inventory is not None,
                         )
-                        mapping.extend(loaded.name_mapping)
+                        if not is_main:
+                            mapping.extend(loaded.name_mapping)
+                        rows.extend(loaded.evidence_mapping)
+                        if loaded.errors:
+                            unreadable.add(normalized.parent)
                         errors.extend(loaded.errors)
                     except Exception as error:
+                        unreadable.add(normalized.parent)
                         errors.append(
                             f"Cannot read '{file}' in archive '{archive}': {error}"
                         )
 
+                if registry_inventory is not None:
+                    registry_inventory.collect(archive, archive_password, signature, archive_members, rows, unreadable)
         except Exception as e:
             errors.append(
                 f"An error occured while searching for {FILE_NAME_MAPPING} in archive {main_archive}/{archive}. Error: {e}"

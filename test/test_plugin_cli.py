@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase, skipUnless
+from types import SimpleNamespace
+from unittest import TestCase, mock, skipUnless
+
+from .hardening_helpers import registry_dirt_fixture
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -25,7 +28,7 @@ from types import SimpleNamespace
 
 from dfir_ogre_common import (
     OgreBatchedPlugin, OgrePlugin, Output, PluginConfiguration,
-    PluginDescription, Record, RunReport, Value,
+    PluginDescription, Record, Registry, RunReport, Value,
 )
 
 
@@ -57,9 +60,13 @@ def parse_result(input_file, plugin_file, run_config, metadata):
         )
         return SimpleNamespace(last_error=None, num_errors=0, output_reports=[output])
     report = RunReport()
+    value = 'parsed'
+    if mode == 'SYSTEM':
+        key, = Registry.load(input_file, '').glob_keys('\\\\data-test')
+        value = str(key.value_data('dword'))
     with Output(run_config, PluginConfiguration.load(plugin_file), metadata) as output:
         record = Record()
-        record.add('value', Value.String('parsed'))
+        record.add('value', Value.String(value))
         output.write(record)
         report.add_output_report(output.get_report())
     if mode == 'partial_error':
@@ -82,6 +89,16 @@ class CliBatchFixture(OgreBatchedPlugin):
     def parse(self, input_files, plugin_file):
         entry = input_files[0]
         return parse_result(entry.file, plugin_file, entry.run_config, entry.metadata)
+
+
+class CollectorFixture(OgrePlugin):
+    def description(self):
+        return SimpleNamespace(
+            get_command=lambda: 'CollectorFixture', accepts_recovered_registry=True,
+        )
+
+    def parse(self, input_file, plugin_file, run_config, metadata):
+        return parse_result(input_file, plugin_file, run_config, metadata)
 """
 
 MAPPING = """<mapping data_type="fixture"><fields>
@@ -94,7 +111,14 @@ class TestPluginCli(TestCase):
         self, folder, filename, configuration, *, library=None, timeout=5, extra_args=()
     ):
         environment = os.environ.copy()
-        environment["PYTHONPATH"] = os.pathsep.join((str(SOURCE), str(folder)))
+        inherited_paths = environment.get("PYTHONPATH", "").split(os.pathsep)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(SOURCE),
+                str(folder),
+                *(str(Path(path).resolve()) for path in inherited_paths if path),
+            )
+        )
         command = [
             sys.executable,
             "-c",
@@ -128,18 +152,27 @@ class TestPluginCli(TestCase):
         return f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
     def run_fixture(
-        self, folder, mode, *, batch=False, timeout=5, extra_args=(), mapping=MAPPING
+        self,
+        folder,
+        mode,
+        *,
+        batch=False,
+        timeout=5,
+        extra_args=(),
+        mapping=MAPPING,
+        parser=None,
+        content=b"fixture",
     ):
         (folder / "cli_fixture.py").write_text(WORKER_LIBRARY, encoding="utf-8")
         configuration = folder / "plugin.xml"
-        parser = "CliBatchFixture" if batch else "CliFixture"
+        parser = parser or ("CliBatchFixture" if batch else "CliFixture")
         batch_attribute = ' batch="true"' if batch else ""
         configuration.write_text(
             f'<plugin parser="{parser}"{batch_attribute}>{mapping}</plugin>',
             encoding="utf-8",
         )
         filename = folder / mode
-        filename.write_bytes(b"fixture")
+        filename.write_bytes(content)
         return self.run_cli(
             folder,
             filename,
@@ -276,6 +309,157 @@ class TestPluginCli(TestCase):
                         {path.name: path.read_bytes() for path in output.iterdir()},
                         {name: b"existing evidence\n"},
                     )
+
+    def test_registry_replay_reports_eligible_plugin_and_respects_dry_run(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            dry_run = self.run_fixture(
+                folder, "exception", parser="CollectorFixture",
+                extra_args=("--registry_replay", "--dry_run"),
+            )
+            self.assertEqual(dry_run.returncode, 0, self.logs(dry_run))
+            self.assertIn(
+                str(folder / "output" / "exception.registry-replay.json"),
+                json.loads(dry_run.stdout)["files"],
+            )
+            self.assertFalse((folder / "output").exists())
+            self.assertNotIn("Registry replay", self.logs(dry_run))
+
+            result = self.run_fixture(
+                folder, "success", parser="CollectorFixture",
+                extra_args=("--registry_replay",),
+            )
+            self.assertEqual(result.returncode, 0, self.logs(result))
+            sidecar = folder / "output" / "success.registry-replay.json"
+            self.assertEqual(
+                json.loads(sidecar.read_text()),
+                {
+                    "registry_replay": [],
+                    "registry_replay_summary": {
+                        "hives_evaluated": 0,
+                        "total_preparation_ms": 0.0,
+                        "total_engine_ms": 0.0,
+                    },
+                },
+            )
+            self.assertFalse(list((folder / "output").glob(".ogre-plugin-*")))
+
+    def test_registry_replay_output_collision_preserves_existing_sidecar(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            sidecar = folder / "output" / "success.registry-replay.json"
+            sidecar.parent.mkdir()
+            sidecar.write_text("existing")
+
+            result = self.run_fixture(
+                folder, "success", parser="CollectorFixture",
+                extra_args=("--registry_replay",),
+            )
+
+            self.assertNotEqual(result.returncode, 0, self.logs(result))
+            self.assertIn("already exists", self.logs(result))
+            self.assertEqual(sidecar.read_text(), "existing")
+            self.assertEqual(list(sidecar.parent.iterdir()), [sidecar])
+
+    def test_registry_replay_delivers_recovered_copy_to_declared_plugin(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            primary, log = registry_dirt_fixture()
+            (folder / "SYSTEM.LOG1").write_bytes(log)
+            result = self.run_fixture(
+                folder,
+                "SYSTEM",
+                parser="CollectorFixture",
+                content=primary,
+                extra_args=("--output_name", "registry"),
+            )
+            self.assertEqual(result.returncode, 0, self.logs(result))
+
+            output = folder / "output"
+            data = json.loads((output / "registry.fixture.jsonl").read_text())
+            self.assertEqual(data["value"], "42")
+            self.assertEqual(data["ogre_md"]["archive_filename"], str(folder / "SYSTEM"))
+            report = json.loads((output / "registry.registry-replay.json").read_text())
+            replay, = report["registry_replay"]
+            self.assertEqual(replay["status"], "recovered")
+            self.assertEqual(replay["mappings"], ["CollectorFixture"])
+            self.assertEqual(report["registry_replay_summary"]["hives_evaluated"], 1)
+            self.assertIn("status=recovered entries=1", self.logs(result))
+            self.assertFalse(list(output.glob(".ogre-plugin-*")))
+            self.assertEqual((folder / "SYSTEM").read_bytes(), primary)
+            self.assertEqual((folder / "SYSTEM.LOG1").read_bytes(), log)
+
+            disabled = self.run_fixture(
+                folder, "SYSTEM", parser="CollectorFixture", content=primary,
+                extra_args=("--disable_registry_replay", "--output_name", "raw"),
+            )
+            self.assertEqual(disabled.returncode, 0, self.logs(disabled))
+            self.assertEqual(json.loads((output / "raw.fixture.jsonl").read_text())["value"], "7")
+            self.assertFalse((output / "raw.registry-replay.json").exists())
+
+    def test_plugin_configuration_and_cli_control_registry_replay(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            configuration = folder / "ogre.yaml"
+            for setting, flags, expected in (
+                ("false", (), False),
+                ("false", ("--registry_replay",), True),
+                ("true", ("--disable_registry_replay",), False),
+            ):
+                with self.subTest(setting=setting, flags=flags):
+                    configuration.write_text(f"registry_replay: {setting}\n")
+                    result = self.run_fixture(
+                        folder, "exception", parser="CollectorFixture",
+                        extra_args=("--configuration", str(configuration), "--dry_run", *flags),
+                    )
+                    self.assertEqual(result.returncode, 0, self.logs(result))
+                    files = json.loads(result.stdout)["files"]
+                    self.assertEqual(
+                        any(name.endswith(".registry-replay.json") for name in files), expected,
+                    )
+
+    def test_registry_replay_sidecar_write_failure_cleans_private_workspace(self):
+        from ogre.plugin_runner import _run_plugin_direct
+
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            library = "cli_sidecar_writer"
+            (folder / f"{library}.py").write_text(
+                WORKER_LIBRARY.replace("CollectorFixture", "SidecarWriterFixture")
+            )
+            self.addCleanup(sys.modules.pop, library, None)
+            configuration = folder / "plugin.xml"
+            configuration.write_text(f'<plugin parser="SidecarWriterFixture">{MAPPING}</plugin>')
+            filename = folder / "success"
+            filename.write_bytes(b"fixture")
+            output = folder / "output"
+            args = SimpleNamespace(
+                computer_name="host",
+                filename=str(filename),
+                include_empty=False,
+                library=library,
+                output_date_format=None,
+                output_folder=str(output),
+                output_format=None,
+                params=None,
+                plugin_config=str(configuration),
+                registry_replay=True,
+                timeline=False,
+            )
+            original_write_text = Path.write_text
+
+            def broken_write(path, text, *args, **kwargs):
+                if path.name == "registry-replay.json":
+                    original_write_text(path, text[:4], *args, **kwargs)
+                    raise OSError("sidecar write failed")
+                return original_write_text(path, text, *args, **kwargs)
+
+            with mock.patch.object(sys, "path", [str(folder), *sys.path]):
+                with mock.patch.object(Path, "write_text", broken_write):
+                    with self.assertLogs("ogre.plugin_runner", level="ERROR") as errors:
+                        self.assertFalse(_run_plugin_direct(args))
+            self.assertIn("sidecar write failed", errors.output[0])
+            self.assertEqual(list(output.iterdir()), [])
 
     def test_repeated_default_command_errors_instead_of_appending(self):
         with TemporaryDirectory() as directory:
@@ -534,6 +718,24 @@ class TestPluginCli(TestCase):
             self.assertFalse(list((Path(directory) / "output").glob(".ogre-plugin-*")))
         self.assertNotEqual(result.returncode, 0, self.logs(result))
         self.assertIn("parsing timed out", self.logs(result))
+
+    def test_registry_replay_worker_timeout_removes_private_workspaces(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            primary, log = registry_dirt_fixture()
+            (folder / "timeout.LOG1").write_bytes(log)
+            result = self.run_fixture(
+                folder,
+                "timeout",
+                parser="CollectorFixture",
+                timeout=1,
+                content=primary,
+                extra_args=("--registry_replay",),
+            )
+            self.assertNotEqual(result.returncode, 0, self.logs(result))
+            self.assertIn("status=recovered entries=1", self.logs(result))
+            self.assertIn("parsing timed out", self.logs(result))
+            self.assertFalse(list((folder / "output").iterdir()))
 
     def test_unknown_parser_exits_nonzero(self):
         with TemporaryDirectory() as directory:
