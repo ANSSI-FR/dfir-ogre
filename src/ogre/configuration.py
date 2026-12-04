@@ -40,6 +40,8 @@ class Configuration:
     mapping: list[Mapping]
     output: dict[str, OutputConfiguration]
     registry_replay: bool = DEFAULT_REGISTRY_REPLAY
+    ese_replay: bool = True
+    ese_replay_command: tuple[str, ...] | None = None
 
 
 def registry_replay_setting(config: dict) -> bool:
@@ -47,6 +49,20 @@ def registry_replay_setting(config: dict) -> bool:
     if not isinstance(enabled, bool):
         raise ValueError("registry_replay must be a YAML boolean")
     return enabled
+
+
+def ese_replay_settings(config: dict) -> tuple[bool, tuple[str, ...] | None]:
+    enabled = config.get("ese_replay", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("ese_replay must be a YAML boolean")
+    command = config.get("ese_replay_command")
+    if command is not None and (
+        not isinstance(command, list) or not command
+        or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in command)
+        or not Path(command[0]).is_absolute()
+    ):
+        raise ValueError("ese_replay_command must be a YAML list beginning with an absolute executable path")
+    return enabled, tuple(command) if command is not None else None
 
 
 def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Mapping:
@@ -157,6 +173,7 @@ def build_configuration(config_dict: dict, global_var: dict[str, str]) -> Config
         mappings,
         output,
         registry_replay_setting(config_dict),
+        *ese_replay_settings(config_dict),
     )
 
 

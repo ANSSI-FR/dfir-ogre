@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Collection, Optional
 
 from .configuration import Mapping
+from .ese_replay import EseEvidenceIndex
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
 
 
@@ -49,6 +50,7 @@ class UnpackResult:
     valid_mapping: list[FileMapping]
     errors: list[str]
     registry_evidence: RegistryEvidenceIndex | None = None
+    ese_evidence: EseEvidenceIndex | None = None
 
 
 @dataclass
@@ -144,9 +146,30 @@ def registry_evidence_for_member(
             attribute_type=row.attribute_type, attribute_name=row.attribute_name,
         ))
     result = tuple(evidence.values())
-    if len(result) > 1:
-        return tuple(replace(item, provenance_error="ambiguous") for item in result)
-    return result
+    if len(result) <= 1:
+        return result
+
+    # GetThis can report the NTFS 8.3 alias and long name for the same sample.
+    # Require the directory and all other provenance to agree.
+    paths = [PureWindowsPath(item.original_path) for item in result]
+    long_names = [
+        (item, path) for item, path in zip(result, paths)
+        if not WINDOWS_SHORT_FILE_PATTERN.fullmatch(path.name)
+    ]
+    if len(long_names) == 1:
+        preferred, long_path = long_names[0]
+        if all(
+            item is preferred or (
+                path.parent == long_path.parent
+                and re.fullmatch(r"[a-z0-9_]{1,6}~[0-9]+", path.stem, re.IGNORECASE)
+                and path.suffix.casefold() == long_path.suffix.casefold()
+                and long_path.stem.casefold().startswith(path.stem.casefold().rsplit("~", 1)[0])
+                and replace(item, original_path=preferred.original_path) == preferred
+            )
+            for item, path in zip(result, paths)
+        ):
+            return (preferred,)
+    return tuple(replace(item, provenance_error="ambiguous") for item in result)
 
 
 def source_relative_parent(

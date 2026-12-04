@@ -27,6 +27,7 @@ from .orc_mapping import (
     registry_evidence_for_member,
     source_relative_parent,
 )
+from .ese_replay import EseEvidenceIndex
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex, RegistryInputError
 from .sevenzip_rename_factory import (
     MAX_FILE_NAME_BYTE_LENGTH,
@@ -100,7 +101,7 @@ def _archive_signature(path: str) -> tuple[int, ...]:
     return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
 
 
-def _registry_log_extractor(
+def _replay_companion_extractor(
     archive: str, password: str | None, archive_signature: tuple[int, ...],
     extraction_root: str,
 ):
@@ -108,7 +109,7 @@ def _registry_log_extractor(
 
     def extract(evidence: Sequence[RegistryEvidence]) -> None:
         if _archive_signature(archive) != archive_signature:
-            raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+            raise RegistryInputError("input_changed", f"Replay companion archive changed: {archive}")
         pending = []
         for log in evidence:
             target = log.path
@@ -116,12 +117,12 @@ def _registry_log_extractor(
             try:
                 _safe_archive_member_path(target_name, extraction_root)
                 if target.resolve() != target:
-                    raise UnsafeArchivePathError(f"Registry log extraction path traverses a link: {target_name}")
+                    raise UnsafeArchivePathError(f"Replay companion extraction path traverses a link: {target_name}")
             except (UnsafeArchivePathError, RuntimeError) as error:
                 raise RegistryInputError("input_changed", str(error)) from error
             if os.path.lexists(target):
                 if target not in extracted or _archive_signature(str(target)) != extracted[target]:
-                    raise RegistryInputError("ambiguous", f"Registry log extraction target already exists: {target_name}")
+                    raise RegistryInputError("ambiguous", f"Replay companion extraction target already exists: {target_name}")
             else:
                 pending.append((log, target_name))
         if not pending:
@@ -138,28 +139,29 @@ def _registry_log_extractor(
                     selected.add(log.member_path, target_name)
                 extract_7z_files(archive, selected, extraction_root, password)
             if _archive_signature(archive) != archive_signature:
-                raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+                raise RegistryInputError("input_changed", f"Replay companion archive changed: {archive}")
             extracted.update({log.path: _archive_signature(str(log.path)) for log, _ in pending})
         except Exception as error:
             for log, _ in pending:
                 log.path.unlink(missing_ok=True)
             if isinstance(error, RegistryInputError):
                 raise
-            raise RegistryInputError("io_error", f"Cannot extract registry logs from '{archive}': {error}") from error
+            raise RegistryInputError("io_error", f"Cannot extract replay companions from '{archive}': {error}") from error
 
     return extract
 
 
-class _RegistryArchiveInventory:
+class _ReplayArchiveInventory:
     def __init__(
         self, source: str, source_signature: tuple[int, ...], extraction_root: str,
-        nested_members: dict[str, str],
+        nested_members: dict[str, str], registry_replay: bool, ese_prefixes: tuple[str, ...],
     ):
         self.source = source
         self.source_signature = source_signature
         self.extraction_root = extraction_root
         self.nested_members = nested_members
-        self.index = RegistryEvidenceIndex()
+        self.index = RegistryEvidenceIndex() if registry_replay else None
+        self.ese_index = EseEvidenceIndex(ese_prefixes) if ese_prefixes else None
         self.by_destination: dict[tuple[Path, str], RegistryEvidence] = {}
         self.signatures = {source: source_signature}
 
@@ -170,11 +172,11 @@ class _RegistryArchiveInventory:
         container = self.nested_members.get(archive)
         if container is None:
             content_root = os.path.join(self.extraction_root, ".files")
-            log_root = os.path.join(self.extraction_root, ".registry-logs", ".files")
+            log_root = os.path.join(self.extraction_root, ".replay-companions", ".files")
         else:
             content_root = _inner_archive_extract_folder(archive, self.extraction_root)
             log_root = _safe_archive_member_path(
-                container, os.path.join(self.extraction_root, ".registry-logs", ".contents"),
+                container, os.path.join(self.extraction_root, ".replay-companions", ".contents"),
             )
             self.signatures[archive] = archive_signature
 
@@ -191,7 +193,7 @@ class _RegistryArchiveInventory:
         by_sample = defaultdict(list)
         for row in rows:
             by_sample[row.sample_name].append(row)
-        extract_logs = _registry_log_extractor(archive, password, archive_signature, log_root)
+        extract_logs = _replay_companion_extractor(archive, password, archive_signature, log_root)
 
         for member, name, target in available:
             raw_member = member.filename
@@ -209,18 +211,23 @@ class _RegistryArchiveInventory:
                 RegistryEvidence(
                     path, "orc", self.source, container, None, raw_member,
                     root=Path(self.extraction_root), provenance_error=reason,
+                    declared_size=member.uncompressed,
                 ),
                 evidence_rows,
             )
             self.by_destination.setdefault((path, name), evidence[0])
             for candidate in evidence:
-                if not candidate.log_candidate:
-                    continue
-                destination = Path(log_root, *PurePosixPath(target).parts)
-                self.index.add(replace(
-                    candidate, path=destination, declared_size=member.uncompressed,
-                    extract=extract_logs,
-                ))
+                registry_log = self.index is not None and candidate.log_candidate
+                ese_log = self.ese_index is not None and self.ese_index.match(candidate)
+                if registry_log or ese_log:
+                    destination = Path(log_root, *PurePosixPath(target).parts)
+                    companion = replace(
+                        candidate, path=destination, extract=extract_logs,
+                    )
+                    if registry_log:
+                        self.index.add(companion)
+                    if ese_log:
+                        self.ese_index.add(companion)
 
     def attach(self, mappings: list[FileMapping]) -> None:
         changed = set()
@@ -247,6 +254,7 @@ def unpack_dfir_orc(
     temp_folder: str,
     *,
     registry_replay: bool = False,
+    ese_prefixes: tuple[str, ...] = (),
 ) -> UnpackResult:
     """
     Selectively extract files from a 7z archive based on mapping rules.
@@ -280,11 +288,12 @@ def unpack_dfir_orc(
         return UnpackResult([], [f"'{archive}' is not a 7z file"])
 
     archive_name = Path(archive).stem
-    if registry_replay:
+    collect_evidence = registry_replay or bool(ese_prefixes)
+    if collect_evidence:
         archive = str(Path(archive).resolve())
         source_hash = hashlib.sha256(os.fsencode(archive)).hexdigest()[:16]
         archive_extract_folder = tempfile.mkdtemp(
-            prefix=f"registry-orc-{source_hash}-", dir=Path(temp_folder).resolve(),
+            prefix=f"replay-orc-{source_hash}-", dir=Path(temp_folder).resolve(),
         )
     else:
         archive_extract_folder = os.path.join(temp_folder, archive_name)
@@ -292,9 +301,9 @@ def unpack_dfir_orc(
 
     # Extract nested archives (sub-archives) from the main archive
     try:
-        source_signature = _archive_signature(archive) if registry_replay else None
+        source_signature = _archive_signature(archive) if collect_evidence else None
         sub_archives_list = _extract_nested_archives(
-            archive, password, archive_extract_folder, registry_replay=registry_replay,
+            archive, password, archive_extract_folder, registry_replay=collect_evidence,
         )
     except Exception as e:
         return UnpackResult(
@@ -312,12 +321,14 @@ def unpack_dfir_orc(
             errors.append(sub_archive.error)
         else:
             sub_archives.append(sub_archive.path)
-            if registry_replay:
+            if collect_evidence:
                 nested_members[sub_archive.path] = sub_archive.member
 
     registry_inventory = (
-        _RegistryArchiveInventory(archive, source_signature, archive_extract_folder, nested_members)
-        if registry_replay else None
+        _ReplayArchiveInventory(
+            archive, source_signature, archive_extract_folder, nested_members, registry_replay, ese_prefixes,
+        )
+        if collect_evidence else None
     )
 
     # Build file mapping for original files in the archive
@@ -377,7 +388,8 @@ def unpack_dfir_orc(
     valid_map = valid_archive_mapping + valid_original_mapping
     if registry_inventory is not None:
         registry_inventory.attach(valid_map)
-    return UnpackResult(valid_map, errors, registry_inventory.index if registry_inventory else None)
+        return UnpackResult(valid_map, errors, registry_inventory.index, registry_inventory.ese_index)
+    return UnpackResult(valid_map, errors)
 
 def _extract_nested_archives(
     archive: str, password: Optional[str], temp_folder: str, *, registry_replay: bool = False,
@@ -443,7 +455,7 @@ def _build_file_mapping(
     password: Optional[str],
     temp_folder: str,
     *,
-    registry_inventory: _RegistryArchiveInventory | None = None,
+    registry_inventory: _ReplayArchiveInventory | None = None,
     main_password: str | None = None,
 ) -> OriginalFileMappingResult:
     """

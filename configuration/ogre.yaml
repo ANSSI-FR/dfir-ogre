@@ -4,6 +4,11 @@ plugin_prefixes:
 # Replay Windows Registry transaction logs before running eligible parsers.
 registry_replay: true
 
+# Recover dirty ESE databases on private copies using Windows esentutl.
+ese_replay: true
+# Optional alternative recovery executable and arguments.
+# ese_replay_command: ["/absolute/path/to/ese-recovery-adapter"]
+
 output_folder: output/$case/
 report_folder: output/$case/report
 temp_folder: tmp_ogre
