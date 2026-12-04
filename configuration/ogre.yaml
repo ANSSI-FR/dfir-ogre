@@ -329,6 +329,22 @@ mapping:
       - timeline
       - raw_data
 
+  # IIS W3C request logs collected by GetThis
+  - original_file_pattern: '(?:.*\\)?u_ex[0-9]+\.log$'
+    plugin_file: $plugin_folder/iis_w3c.xml
+    mapping_label: iis_w3c_request
+    output:
+      - timeline
+      - raw_data
+
+  # Windows Firewall text logs collected by GetThis
+  - original_file_pattern: '(?:.*\\)?pfirewall\.log$'
+    plugin_file: $plugin_folder/windows_firewall_log.xml
+    mapping_label: windows_firewall_event
+    output:
+      - timeline
+      - raw_data
+
   # Prefetch
   - original_file_pattern: '.*\\prefetch\\.*\.pf$'
     plugin_file: $plugin_folder/prefetch.xml
