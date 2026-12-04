@@ -6,6 +6,7 @@ from typing import Collection, Optional
 
 from .configuration import Mapping
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
+from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 
 WINDOWS_SHORT_FILE_PATTERN = re.compile(".*~[0-9]+\\.[a-zA-Z0-9_]+", re.IGNORECASE)
@@ -49,6 +50,7 @@ class UnpackResult:
     valid_mapping: list[FileMapping]
     errors: list[str]
     registry_evidence: RegistryEvidenceIndex | None = None
+    sqlite_wal_evidence: SQLiteWalEvidenceIndex | None = None
 
 
 @dataclass

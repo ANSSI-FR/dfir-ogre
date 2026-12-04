@@ -4,6 +4,9 @@ plugin_prefixes:
 # Replay Windows Registry transaction logs before running eligible parsers.
 registry_replay: true
 
+# Prepare collected SQLite WAL databases for compatible parsers.
+sqlite_wal: true
+
 output_folder: /tmp/ogre_data/
 temp_folder: /tmp/ogre_tmp/
 inner_archive_password: avproof

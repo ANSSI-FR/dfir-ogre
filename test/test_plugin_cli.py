@@ -3,8 +3,11 @@
 import gzip
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -22,7 +25,9 @@ LNK_CONFIGURATION = WINDOWS_PLUGIN / "configuration" / "lnk_batched.xml"
 # failure boundary without relying on platform-specific parser failures.
 WORKER_LIBRARY = """
 import os
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +104,25 @@ class CollectorFixture(OgrePlugin):
 
     def parse(self, input_file, plugin_file, run_config, metadata):
         return parse_result(input_file, plugin_file, run_config, metadata)
+
+
+class SqliteWalFixture(OgrePlugin):
+    def description(self):
+        return SimpleNamespace(
+            get_command=lambda: 'SqliteWalFixture', accepts_sqlite_wal=True,
+        )
+
+    def parse(self, input_file, plugin_file, run_config, metadata):
+        uri = Path(input_file).absolute().as_uri() + '?mode=ro&immutable=1'
+        report = RunReport()
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            with Output(run_config, PluginConfiguration.load(plugin_file), metadata) as output:
+                for (value,) in db.execute('SELECT value FROM items ORDER BY value'):
+                    record = Record()
+                    record.add('value', Value.String(value))
+                    output.write(record)
+                report.add_output_report(output.get_report())
+        return report
 """
 
 MAPPING = """<mapping data_type="fixture"><fields>
@@ -107,6 +131,52 @@ MAPPING = """<mapping data_type="fixture"><fields>
 
 
 class TestPluginCli(TestCase):
+    def test_sqlite_wal_reaches_a_declared_plugin_and_writes_its_report(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "authoring.db"
+            primary = folder / "collection.db"
+            wal = folder / "collection.db-wal"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA wal_autocheckpoint=0")
+                db.execute("CREATE TABLE items (value TEXT)")
+                db.execute("INSERT INTO items VALUES ('base')")
+                db.commit()
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                db.execute("INSERT INTO items VALUES ('wal')")
+                db.commit()
+                shutil.copyfile(source, primary)
+                shutil.copyfile(folder / "authoring.db-wal", wal)
+            before = (primary.read_bytes(), wal.read_bytes())
+            config = folder / "plugin.xml"
+            config.write_text(
+                f'<plugin parser="SqliteWalFixture">{MAPPING}</plugin>', encoding="utf-8"
+            )
+            (folder / "cli_fixture.py").write_text(WORKER_LIBRARY, encoding="utf-8")
+            result = self.run_cli(folder, primary, config, library="cli_fixture")
+            self.assertEqual(result.returncode, 0, self.logs(result))
+            output = folder / "output"
+            data = (output / "collection.fixture.jsonl").read_text()
+            self.assertEqual([json.loads(line)["value"] for line in data.splitlines()], ["base", "wal"])
+            report = json.loads((output / "collection.sqlite-wal.json").read_text())
+            entry, = report["sqlite_wal"]
+            self.assertEqual(entry["status"], "applied")
+            self.assertGreater(report["sqlite_wal_summary"]["frames_applied"], 0)
+            self.assertEqual((primary.read_bytes(), wal.read_bytes()), before)
+            self.assertFalse((folder / "collection.db-shm").exists())
+
+            settings = folder / "ogre.yaml"
+            settings.write_text("sqlite_wal: false", encoding="utf-8")
+            disabled = self.run_cli(
+                folder, primary, config, library="cli_fixture",
+                extra_args=("--configuration", str(settings), "--output_name", "disabled"),
+            )
+            self.assertEqual(disabled.returncode, 0, self.logs(disabled))
+            data = (output / "disabled.fixture.jsonl").read_text()
+            self.assertEqual([json.loads(line)["value"] for line in data.splitlines()], ["base"])
+            self.assertFalse((output / "disabled.sqlite-wal.json").exists())
+
     def run_cli(
         self, folder, filename, configuration, *, library=None, timeout=5, extra_args=()
     ):

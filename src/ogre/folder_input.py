@@ -21,6 +21,7 @@ from .orc_mapping import (
     registry_evidence_for_member,
 )
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
+from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 if TYPE_CHECKING:
     from .run_preparation import RunConfigGrouper, VariableResolver
@@ -215,6 +216,7 @@ def _folder_originals(
 def scan_folder(
     root: Path, mappings: Sequence[Mapping], exclusions: Sequence[Path], *,
     registry_replay: bool = False,
+    sqlite_wal: bool = False,
 ) -> UnpackResult:
     """Snapshot regular files without following links, then apply mapping regexes."""
     patterns = [
@@ -230,6 +232,7 @@ def scan_folder(
     errors: list[str] = []
     files: list[Path] = []
     unreadable_indexes: set[PurePosixPath] = set()
+    inventory_enabled = registry_replay or sqlite_wal
 
     def excluded(path: Path) -> bool:
         return any(path == area or area in path.parents for area in exclusions)
@@ -250,7 +253,7 @@ def scan_folder(
                 continue
             try:
                 if entry.is_symlink():
-                    if registry_replay and entry.name.casefold() == FILE_NAME_MAPPING.casefold():
+                    if inventory_enabled and entry.name.casefold() == FILE_NAME_MAPPING.casefold():
                         unreadable_indexes.add(PurePosixPath(directory.relative_to(root).as_posix()))
                     continue
                 if entry.is_dir(follow_symlinks=False):
@@ -262,10 +265,11 @@ def scan_folder(
 
     collect(root)
     files.sort(key=lambda path: path.relative_to(root).as_posix())
-    evidence_rows = defaultdict(list) if registry_replay else None
+    evidence_rows = defaultdict(list) if inventory_enabled else None
     registry_inventory = RegistryEvidenceIndex() if registry_replay else None
+    sqlite_inventory = SQLiteWalEvidenceIndex() if sqlite_wal else None
     originals, ambiguous = _folder_originals(
-        root, files, errors, evidence_rows, unreadable_indexes if registry_replay else None,
+        root, files, errors, evidence_rows, unreadable_indexes if inventory_enabled else None,
     )
     preferred = build_original_lookup(
         [original for group in originals.values() for original in group]
@@ -277,7 +281,7 @@ def scan_folder(
         if parent == ".":
             parent = ""
         primary = None
-        if registry_inventory is not None:
+        if evidence_rows is not None:
             rows = evidence_rows.get(relative, ())
             blocked = not rows and any(
                 parent in unreadable_indexes for parent in PurePosixPath(relative).parents
@@ -290,7 +294,10 @@ def scan_folder(
                 rows,
             )
             for candidate in evidence:
-                registry_inventory.add(candidate)
+                if registry_inventory is not None:
+                    registry_inventory.add(candidate)
+                if sqlite_inventory is not None:
+                    sqlite_inventory.add(candidate)
             primary = evidence[0]
         for mapping, pattern in patterns:
             candidates = (
@@ -331,4 +338,4 @@ def scan_folder(
                         registry_evidence=primary,
                     )
                 )
-    return UnpackResult(selected, errors, registry_inventory)
+    return UnpackResult(selected, errors, registry_inventory, sqlite_inventory)

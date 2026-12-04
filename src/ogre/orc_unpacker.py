@@ -33,6 +33,7 @@ from .sevenzip_rename_factory import (
     need_rename,
     rename_file,
 )
+from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ def _archive_signature(path: str) -> tuple[int, ...]:
     return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
 
 
-def _registry_log_extractor(
+def _companion_extractor(
     archive: str, password: str | None, archive_signature: tuple[int, ...],
     extraction_root: str,
 ):
@@ -108,7 +109,7 @@ def _registry_log_extractor(
 
     def extract(evidence: Sequence[RegistryEvidence]) -> None:
         if _archive_signature(archive) != archive_signature:
-            raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+            raise RegistryInputError("input_changed", f"Companion archive changed: {archive}")
         pending = []
         for log in evidence:
             target = log.path
@@ -116,12 +117,12 @@ def _registry_log_extractor(
             try:
                 _safe_archive_member_path(target_name, extraction_root)
                 if target.resolve() != target:
-                    raise UnsafeArchivePathError(f"Registry log extraction path traverses a link: {target_name}")
+                    raise UnsafeArchivePathError(f"Companion extraction path traverses a link: {target_name}")
             except (UnsafeArchivePathError, RuntimeError) as error:
                 raise RegistryInputError("input_changed", str(error)) from error
             if os.path.lexists(target):
                 if target not in extracted or _archive_signature(str(target)) != extracted[target]:
-                    raise RegistryInputError("ambiguous", f"Registry log extraction target already exists: {target_name}")
+                    raise RegistryInputError("ambiguous", f"Companion extraction target already exists: {target_name}")
             else:
                 pending.append((log, target_name))
         if not pending:
@@ -138,28 +139,29 @@ def _registry_log_extractor(
                     selected.add(log.member_path, target_name)
                 extract_7z_files(archive, selected, extraction_root, password)
             if _archive_signature(archive) != archive_signature:
-                raise RegistryInputError("input_changed", f"Registry log archive changed: {archive}")
+                raise RegistryInputError("input_changed", f"Companion archive changed: {archive}")
             extracted.update({log.path: _archive_signature(str(log.path)) for log, _ in pending})
         except Exception as error:
             for log, _ in pending:
                 log.path.unlink(missing_ok=True)
             if isinstance(error, RegistryInputError):
                 raise
-            raise RegistryInputError("io_error", f"Cannot extract registry logs from '{archive}': {error}") from error
+            raise RegistryInputError("io_error", f"Cannot extract companions from '{archive}': {error}") from error
 
     return extract
 
 
-class _RegistryArchiveInventory:
+class _ArchiveEvidenceInventory:
     def __init__(
         self, source: str, source_signature: tuple[int, ...], extraction_root: str,
-        nested_members: dict[str, str],
+        nested_members: dict[str, str], *, registry_replay: bool, sqlite_wal: bool,
     ):
         self.source = source
         self.source_signature = source_signature
         self.extraction_root = extraction_root
         self.nested_members = nested_members
-        self.index = RegistryEvidenceIndex()
+        self.registry_index = RegistryEvidenceIndex() if registry_replay else None
+        self.sqlite_wal_index = SQLiteWalEvidenceIndex() if sqlite_wal else None
         self.by_destination: dict[tuple[Path, str], RegistryEvidence] = {}
         self.signatures = {source: source_signature}
 
@@ -191,7 +193,7 @@ class _RegistryArchiveInventory:
         by_sample = defaultdict(list)
         for row in rows:
             by_sample[row.sample_name].append(row)
-        extract_logs = _registry_log_extractor(archive, password, archive_signature, log_root)
+        extract_logs = _companion_extractor(archive, password, archive_signature, log_root)
 
         for member, name, target in available:
             raw_member = member.filename
@@ -214,13 +216,19 @@ class _RegistryArchiveInventory:
             )
             self.by_destination.setdefault((path, name), evidence[0])
             for candidate in evidence:
-                if not candidate.log_candidate:
+                registry_log = self.registry_index is not None and candidate.log_candidate
+                sqlite_log = self.sqlite_wal_index is not None and self.sqlite_wal_index.match(candidate)
+                if not (registry_log or sqlite_log):
                     continue
                 destination = Path(log_root, *PurePosixPath(target).parts)
-                self.index.add(replace(
+                companion = replace(
                     candidate, path=destination, declared_size=member.uncompressed,
                     extract=extract_logs,
-                ))
+                )
+                if registry_log:
+                    self.registry_index.add(companion)
+                if sqlite_log:
+                    self.sqlite_wal_index.add(companion)
 
     def attach(self, mappings: list[FileMapping]) -> None:
         changed = set()
@@ -247,6 +255,7 @@ def unpack_dfir_orc(
     temp_folder: str,
     *,
     registry_replay: bool = False,
+    sqlite_wal: bool = False,
 ) -> UnpackResult:
     """
     Selectively extract files from a 7z archive based on mapping rules.
@@ -280,11 +289,13 @@ def unpack_dfir_orc(
         return UnpackResult([], [f"'{archive}' is not a 7z file"])
 
     archive_name = Path(archive).stem
-    if registry_replay:
+    inventory_enabled = registry_replay or sqlite_wal
+    if inventory_enabled:
         archive = str(Path(archive).resolve())
         source_hash = hashlib.sha256(os.fsencode(archive)).hexdigest()[:16]
+        prefix = "registry-orc" if registry_replay else "sqlite-orc"
         archive_extract_folder = tempfile.mkdtemp(
-            prefix=f"registry-orc-{source_hash}-", dir=Path(temp_folder).resolve(),
+            prefix=f"{prefix}-{source_hash}-", dir=Path(temp_folder).resolve(),
         )
     else:
         archive_extract_folder = os.path.join(temp_folder, archive_name)
@@ -292,9 +303,9 @@ def unpack_dfir_orc(
 
     # Extract nested archives (sub-archives) from the main archive
     try:
-        source_signature = _archive_signature(archive) if registry_replay else None
+        source_signature = _archive_signature(archive) if inventory_enabled else None
         sub_archives_list = _extract_nested_archives(
-            archive, password, archive_extract_folder, registry_replay=registry_replay,
+            archive, password, archive_extract_folder, registry_replay=inventory_enabled,
         )
     except Exception as e:
         return UnpackResult(
@@ -312,18 +323,21 @@ def unpack_dfir_orc(
             errors.append(sub_archive.error)
         else:
             sub_archives.append(sub_archive.path)
-            if registry_replay:
+            if inventory_enabled:
                 nested_members[sub_archive.path] = sub_archive.member
 
-    registry_inventory = (
-        _RegistryArchiveInventory(archive, source_signature, archive_extract_folder, nested_members)
-        if registry_replay else None
+    evidence_inventory = (
+        _ArchiveEvidenceInventory(
+            archive, source_signature, archive_extract_folder, nested_members,
+            registry_replay=registry_replay, sqlite_wal=sqlite_wal,
+        )
+        if source_signature is not None else None
     )
 
     # Build file mapping for original files in the archive
     original_files = _build_file_mapping(
         archive, sub_archives, inner_archive_password, archive_extract_folder,
-        registry_inventory=registry_inventory, main_password=password,
+        evidence_inventory=evidence_inventory, main_password=password,
     )
     errors = errors + original_files.errors
 
@@ -375,9 +389,12 @@ def unpack_dfir_orc(
         )
      # Combine valid mappings from both strategies
     valid_map = valid_archive_mapping + valid_original_mapping
-    if registry_inventory is not None:
-        registry_inventory.attach(valid_map)
-    return UnpackResult(valid_map, errors, registry_inventory.index if registry_inventory else None)
+    if evidence_inventory is None:
+        return UnpackResult(valid_map, errors)
+    evidence_inventory.attach(valid_map)
+    return UnpackResult(
+        valid_map, errors, evidence_inventory.registry_index, evidence_inventory.sqlite_wal_index,
+    )
 
 def _extract_nested_archives(
     archive: str, password: Optional[str], temp_folder: str, *, registry_replay: bool = False,
@@ -443,7 +460,7 @@ def _build_file_mapping(
     password: Optional[str],
     temp_folder: str,
     *,
-    registry_inventory: _RegistryArchiveInventory | None = None,
+    evidence_inventory: _ArchiveEvidenceInventory | None = None,
     main_password: str | None = None,
 ) -> OriginalFileMappingResult:
     """
@@ -463,7 +480,7 @@ def _build_file_mapping(
     """
     mapping: List[OriginalNameMapping] = []
     errors = []
-    archives = [*sub_archives, main_archive] if registry_inventory is not None else sub_archives
+    archives = [*sub_archives, main_archive] if evidence_inventory is not None else sub_archives
     for archive in archives:
         is_main = archive == main_archive
         archive_password = main_password if is_main else password
@@ -473,9 +490,9 @@ def _build_file_mapping(
         rows: list[OriginalNameMapping] = []
         unreadable: set[PurePosixPath] = set()
         try:
-            signature = _archive_signature(archive) if registry_inventory is not None else None
+            signature = _archive_signature(archive) if evidence_inventory is not None else None
             with py7zr.SevenZipFile(archive, password=archive_password) as file7z:
-                archive_members = list(file7z.files) if registry_inventory is not None else None
+                archive_members = list(file7z.files) if evidence_inventory is not None else None
                 if archive_members is None:
                     file_list = file7z.getnames()
                 else:
@@ -490,7 +507,7 @@ def _build_file_mapping(
                         continue
                     try:
                         get_this_file = _safe_archive_member_path(file, inner_folder)
-                        if registry_inventory is not None:
+                        if evidence_inventory is not None:
                             name = _registry_member_path(file)
                             if file not in regular or counts[os.path.normcase(name)] > 1:
                                 raise UnsafeArchivePathError(f"GetThis member '{file}' is not a unique regular file")
@@ -498,7 +515,7 @@ def _build_file_mapping(
                         file7z.extract(inner_folder, [file])
                         loaded = read_getthis_mappings(
                             get_this_file, archive, normalized.parent.as_posix(),
-                            index_member=file, registry_replay=registry_inventory is not None,
+                            index_member=file, registry_replay=evidence_inventory is not None,
                         )
                         if not is_main:
                             mapping.extend(loaded.name_mapping)
@@ -512,8 +529,8 @@ def _build_file_mapping(
                             f"Cannot read '{file}' in archive '{archive}': {error}"
                         )
 
-                if registry_inventory is not None:
-                    registry_inventory.collect(archive, archive_password, signature, archive_members, rows, unreadable)
+                if evidence_inventory is not None:
+                    evidence_inventory.collect(archive, archive_password, signature, archive_members, rows, unreadable)
         except Exception as e:
             errors.append(
                 f"An error occured while searching for {FILE_NAME_MAPPING} in archive {main_archive}/{archive}. Error: {e}"

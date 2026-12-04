@@ -40,12 +40,20 @@ class Configuration:
     mapping: list[Mapping]
     output: dict[str, OutputConfiguration]
     registry_replay: bool = DEFAULT_REGISTRY_REPLAY
+    sqlite_wal: bool = True
 
 
 def registry_replay_setting(config: dict) -> bool:
     enabled = config.get("registry_replay", DEFAULT_REGISTRY_REPLAY)
     if not isinstance(enabled, bool):
         raise ValueError("registry_replay must be a YAML boolean")
+    return enabled
+
+
+def sqlite_wal_setting(config: dict) -> bool:
+    enabled = config.get("sqlite_wal", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("sqlite_wal must be a YAML boolean")
     return enabled
 
 
@@ -157,6 +165,7 @@ def build_configuration(config_dict: dict, global_var: dict[str, str]) -> Config
         mappings,
         output,
         registry_replay_setting(config_dict),
+        sqlite_wal_setting(config_dict),
     )
 
 

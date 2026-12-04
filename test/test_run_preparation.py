@@ -818,7 +818,10 @@ def write_value(entry, plugin_file, value):
 
 class CollectorFixture(OgreBatchedPlugin):
     def description(self):
-        return PluginDescription("CollectorFixture", "Fixture", accepts_recovered_registry=True)
+        return PluginDescription(
+            "CollectorFixture", "Fixture",
+            accepts_recovered_registry=True, accepts_sqlite_wal=True,
+        )
 
     def parse(self, entries, plugin_file):
         entry = entries[0]

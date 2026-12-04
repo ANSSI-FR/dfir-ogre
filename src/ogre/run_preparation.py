@@ -45,6 +45,8 @@ from .registry_replay import (
     RegistryLogSelection,
     prepare_registry_hive,
 )
+from .sqlite_wal import SQLiteWalPreparation
+from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +227,7 @@ class BatchEntryBuilder:
         *,
         source_name: str | None = None,
         effective_path: str | None = None,
+        sqlite_wal_managed: bool = False,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
         output = []
@@ -257,6 +260,8 @@ class BatchEntryBuilder:
         params = self.resolver.resolve_mapping_params(
             mapping, archive, source_name=source_name
         )
+        if sqlite_wal_managed:
+            params["sqlite_wal_managed"] = "true"
         run_config = RunConfiguration(
             output,
             mapping.force_nake_case,
@@ -308,6 +313,7 @@ class PluginDefinition:
     module: str
     batch: bool
     accepts_recovered_registry: bool = False
+    accepts_sqlite_wal: bool = False
 
     @property
     def module_name(self) -> str:
@@ -380,6 +386,7 @@ class ArchivePlanResult:
     errors: list[str]
     last_archive: str
     registry_replay: list[dict[str, Any]] | None = None
+    sqlite_wal: list[dict[str, Any]] | None = None
 
 
 class RegistryReplayPreparation:
@@ -439,6 +446,7 @@ class MappingRunPlanner:
         load_parser: Callable[[str], tuple[str, bool]],
         *,
         registry_replay: RegistryReplayPreparation | None = None,
+        sqlite_wal: SQLiteWalPreparation | None = None,
     ):
         self.configuration = configuration
         self.parsers = parsers
@@ -446,6 +454,7 @@ class MappingRunPlanner:
         self.builder = builder
         self.load_parser = load_parser
         self.registry_replay = registry_replay
+        self.sqlite_wal = sqlite_wal
 
     def add_source(
         self,
@@ -455,7 +464,9 @@ class MappingRunPlanner:
         *,
         source_name: str | None = None,
         registry_evidence: RegistryEvidenceIndex | None = None,
-    ) -> None:
+        sqlite_wal_evidence: SQLiteWalEvidenceIndex | None = None,
+    ) -> list[str]:
+        errors = []
         archive_outputs = {
             name: self.resolver.resolve_archive_output(
                 output, source, source_name=source_name
@@ -495,6 +506,24 @@ class MappingRunPlanner:
                         mapping.mapping_label,
                     )
                 )
+            sqlite_wal_managed = (
+                parser_definition.accepts_sqlite_wal
+                and self.sqlite_wal is not None
+                and sqlite_wal_evidence is not None
+                and file_mapping.registry_evidence is not None
+            )
+            if sqlite_wal_managed:
+                primary = file_mapping.registry_evidence
+                staged_path = self.sqlite_wal.path_for(
+                    primary,
+                    lambda: sqlite_wal_evidence.select(primary),
+                    mapping.mapping_label,
+                )
+                if staged_path is None:
+                    errors.append(f"Could not isolate SQLite input '{file_mapping.archive_file}'")
+                    continue
+                if staged_path != primary.path:
+                    effective_path = str(staged_path)
             batch_entry = self.builder.build(
                 source,
                 archive_outputs,
@@ -502,6 +531,7 @@ class MappingRunPlanner:
                 selection,
                 source_name=source_name,
                 effective_path=effective_path,
+                sqlite_wal_managed=sqlite_wal_managed,
             )
             runs.add(
                 batch_entry,
@@ -512,6 +542,17 @@ class MappingRunPlanner:
                 is_batched,
                 mapping.timeout,
             )
+
+
+        return errors
+
+
+def _sqlite_wal_preparation(
+    configuration: Configuration, parsers: dict[str, PluginDefinition],
+) -> SQLiteWalPreparation | None:
+    if configuration.sqlite_wal and any(parser.accepts_sqlite_wal for parser in parsers.values()):
+        return SQLiteWalPreparation(Path(configuration.temp_folder))
+    return None
 
 
 class ArchiveRunPlanner:
@@ -554,6 +595,7 @@ class ArchiveRunPlanner:
             if self.registry_replay
             else None
         )
+        wal_preparation = _sqlite_wal_preparation(self.configuration, self.parsers)
         mapping_planner = MappingRunPlanner(
             self.configuration,
             self.parsers,
@@ -561,12 +603,15 @@ class ArchiveRunPlanner:
             builder,
             self.load_parser,
             registry_replay=replay_preparation,
+            sqlite_wal=wal_preparation,
         )
 
         build_inventory = self.registry_replay and any(
             parser.accepts_recovered_registry for parser in self.parsers.values()
         )
         unpack_options = {"registry_replay": True} if build_inventory else {}
+        if wal_preparation is not None:
+            unpack_options["sqlite_wal"] = True
         for archive in self.outcome.archives:
             last_archive = archive
             unpacked = self.unpack(
@@ -578,11 +623,14 @@ class ArchiveRunPlanner:
                 **unpack_options,
             )
             errors.extend(unpacked.errors)
-            mapping_planner.add_source(
-                archive,
-                unpacked.valid_mapping,
-                grouper,
-                registry_evidence=unpacked.registry_evidence,
+            errors.extend(
+                mapping_planner.add_source(
+                    archive,
+                    unpacked.valid_mapping,
+                    grouper,
+                    registry_evidence=unpacked.registry_evidence,
+                    sqlite_wal_evidence=unpacked.sqlite_wal_evidence,
+                )
             )
 
         builder.finalize_output_names()
@@ -591,6 +639,7 @@ class ArchiveRunPlanner:
             errors,
             last_archive,
             replay_preparation.reports() if replay_preparation is not None else None,
+            (wal_preparation.reports() or None) if wal_preparation is not None else None,
         )
 
 
@@ -667,6 +716,7 @@ def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
                 module_name,
                 batch,
                 getattr(description, "accepts_recovered_registry", False) is True,
+                getattr(description, "accepts_sqlite_wal", False) is True,
             )
 
     return parser_dict
@@ -685,6 +735,7 @@ class PrepareRunResult:
     source_folder: str | None = None
     run_id: str | None = None
     registry_replay: list[dict[str, Any]] | None = None
+    sqlite_wal: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -747,7 +798,7 @@ def prepare_runs(
     try:
         plan = planner.plan()
     except BaseException:
-        if registry_replay:
+        if registry_replay or context.configuration.sqlite_wal:
             shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
         raise
     return PrepareRunResult(
@@ -760,6 +811,7 @@ def prepare_runs(
         report_folder,
         context.configuration.temp_folder,
         registry_replay=plan.registry_replay,
+        sqlite_wal=plan.sqlite_wal,
     )
 
 
@@ -792,13 +844,15 @@ def prepare_folder_runs(
     )
     report_folder = resolver.resolve_report_folder()
     exclusions = plan_folder_exclusions(root, configuration, resolver, conf_file)
-    if registry_replay:
+    wal_preparation = _sqlite_wal_preparation(configuration, parsers)
+    if registry_replay or wal_preparation is not None:
         init_logger(conf_file)
     build_inventory = registry_replay and any(
         parser.accepts_recovered_registry for parser in parsers.values()
     )
     scanned = scan_folder(
-        root, configuration.mapping, exclusions, registry_replay=build_inventory
+        root, configuration.mapping, exclusions, registry_replay=build_inventory,
+        **({"sqlite_wal": True} if wal_preparation is not None else {}),
     )
     errors = list(scanned.errors)
     if not scanned.valid_mapping:
@@ -831,19 +885,23 @@ def prepare_folder_runs(
         builder,
         load_plugin_parser,
         registry_replay=replay_preparation,
+        sqlite_wal=wal_preparation,
     )
     try:
-        mapping_planner.add_source(
-            str(root),
-            scanned.valid_mapping,
-            runs,
-            source_name=root.name,
-            registry_evidence=scanned.registry_evidence,
+        errors.extend(
+            mapping_planner.add_source(
+                str(root),
+                scanned.valid_mapping,
+                runs,
+                source_name=root.name,
+                registry_evidence=scanned.registry_evidence,
+                sqlite_wal_evidence=scanned.sqlite_wal_evidence,
+            )
         )
         builder.finalize_output_names()
         validate_concrete_folder_outputs(root, runs, exclusions)
     except BaseException:
-        if registry_replay:
+        if registry_replay or wal_preparation is not None:
             shutil.rmtree(configuration.temp_folder, ignore_errors=True)
         raise
 
@@ -859,4 +917,5 @@ def prepare_folder_runs(
         str(root),
         Path(configuration.temp_folder).name,
         replay_preparation.reports() if replay_preparation is not None else None,
+        (wal_preparation.reports() or None) if wal_preparation is not None else None,
     )
