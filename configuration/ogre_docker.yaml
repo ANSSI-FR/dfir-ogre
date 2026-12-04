@@ -281,6 +281,45 @@ mapping:
       - timeline
       - raw_data
 
+  # AnyDesk connection and transfer logs collected by GetThis
+  - original_file_pattern: '^(?:[A-Z]:)?\\(?:ProgramData|Users\\[^\\]+\\AppData\\Roaming)\\AnyDesk\\(?:ad_[^\\]+\\)?(?:ad(?:_[^\\]+)?\.trace|(?:connection|file_transfer)_trace\.txt)$'
+    plugin_file: $plugin_folder/anydesk.xml
+    mapping_label: anydesk_log
+    output:
+      - timeline
+      - raw_data
+
+  # Microsoft Defender DetectionHistory collected by GetThis
+  - original_file_pattern: '^(?:[A-Z]:)?\\ProgramData\\Microsoft\\Windows Defender\\Scans\\History\\Service\\DetectionHistory\\[^\\]+\\[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}$'
+    plugin_file: $plugin_folder/defender_detection_history.xml
+    mapping_label: defender_detection_history
+    output:
+      - timeline
+      - raw_data
+
+  # Microsoft Defender support logs collected by GetThis
+  - original_file_pattern: '^(?:[A-Z]:)?\\ProgramData\\Microsoft\\Windows Defender\\Support\\MPLog-[^\\]+\.log$'
+    plugin_file: $plugin_folder/defender_mplog.xml
+    mapping_label: defender_mplog
+    output:
+      - timeline
+      - raw_data
+
+  # SetupAPI device installation logs collected by GetThis
+  - original_file_pattern: '(?:.*\\)?setupapi\.dev(?:\.[^\\]+)?\.log$'
+    plugin_file: $plugin_folder/setupapi_log.xml
+    mapping_label: setupapi_installation
+    output:
+      - raw_data
+
+  # TeamViewer session and application logs collected by GetThis
+  - original_file_pattern: '(?:.*\\)?(?:TeamViewer[^\\]*\.log|Connections_incoming\.txt)$'
+    plugin_file: $plugin_folder/teamviewer.xml
+    mapping_label: teamviewer_log
+    output:
+      - timeline
+      - raw_data
+
   # Prefetch
   - original_file_pattern: '.*\\prefetch\\.*\.pf$'
     plugin_file: $plugin_folder/prefetch.xml
