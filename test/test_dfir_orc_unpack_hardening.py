@@ -4,8 +4,9 @@ import io
 from pathlib import Path
 
 import py7zr
+import yaml
 
-from ogre.configuration import Mapping
+from ogre.configuration import Mapping, load_mapping
 from ogre.dfir_orc_unpack import load_archive_metadata, unpack_dfir_orc
 
 from .hardening_helpers import TempFolderTestCase
@@ -87,6 +88,37 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             any("Unsafe archive member path" in error for error in result.errors),
             result.errors,
         )
+
+    def test_shipped_profiles_route_legacy_setupapi_with_empty_getthis_index(self):
+        work = Path(self.temp_folder)
+        inner = work / "GetThis_Additional.7z"
+        main = work / "collection.7z"
+        member = (
+            "divers/2480F63E80F615D0_100000000001C_1000000000E05_3_setupapi.log_"
+            "{00000000-0000-0000-0000-000000000000}.data"
+        )
+        contents = b"[2008/02/03 14:15:16 120.7 Driver Install]\r\n"
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.writestr(b"\xef\xbb\xbf", "GetThis.csv")
+            archive.writestr(contents, member)
+            archive.writestr(b"other SetupAPI log", "divers/setupapi.app.log")
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+
+        configuration = Path(__file__).resolve().parents[1] / "configuration"
+        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+            with self.subTest(profile=profile):
+                document = yaml.safe_load((configuration / profile).read_text())
+                mappings = [
+                    load_mapping(rule, 3600, True)
+                    for rule in document["mapping"]
+                    if rule["mapping_label"] == "setupapi_installation"
+                ]
+                result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
+                (matched,) = result.valid_mapping
+                self.assertEqual(matched.archive_file, member)
+                self.assertIsNone(matched.original_file)
+                self.assertEqual(Path(matched.file).read_bytes(), contents)
 
     def test_json_archive_definition_requires_unencrypted_archives(self):
         archive_definition = """{

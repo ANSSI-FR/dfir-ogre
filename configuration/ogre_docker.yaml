@@ -312,6 +312,13 @@ mapping:
     output:
       - raw_data
 
+  # Historical GetThis samples retain the log name even when the index is empty
+  - archive_file_pattern: '(?:.*/)?(?:setupapi\.log|[0-9a-f]+_[0-9a-f]+_[0-9a-f]+_[0-9]+_setupapi\.log_\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}\.data)$'
+    plugin_file: $plugin_folder/setupapi_log.xml
+    mapping_label: setupapi_installation
+    output:
+      - raw_data
+
   # TeamViewer session and application logs collected by GetThis
   - original_file_pattern: '(?:.*\\)?(?:TeamViewer[^\\]*\.log|Connections_incoming\.txt)$'
     plugin_file: $plugin_folder/teamviewer.xml
