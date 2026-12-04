@@ -31,7 +31,9 @@ The full documentation is available on the website : https://anssi-fr.github.i
 |------|-----------------|
 | **Python** | 3.10 or newer |
 | **git** | any recent version |
-| **uv** | ≥ 0.4 (installable with `pip`)
+| **uv** | 0.7.21 or newer (installable with `pip`) |
+| **Rust and Cargo** | Current stable toolchain |
+| **C compiler and build tools** | `build-essential` on Debian |
 
 
 ### Clone and install the repositories
@@ -40,15 +42,14 @@ The full documentation is available on the website : https://anssi-fr.github.i
 # Choose a location 
 mkdir -p ~/dfir-ogre && cd ~/dfir-ogre
 
-git clone https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git
-git clone https://github.com/ANSSI-FR/dfir-ogre.git
+git clone --branch 2.0.0-beta3 --single-branch https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git
+git clone --branch 2.0.0-beta3 --single-branch https://github.com/ANSSI-FR/dfir-ogre.git
 
-#create the virtual environment
-uv venv 
-uv pip install ./dfir-ogre
+# Install the project and its pinned Git dependencies
+uv sync --project dfir-ogre --no-editable
 
 # Activate the virtual environment
-source .venv/bin/activate
+source dfir-ogre/.venv/bin/activate
 ```
 
 The prompt should now show the venv name, e.g. `(dfir-ogre) $`.
@@ -74,7 +75,7 @@ dfir-ogre orc \
 ```bash
 dfir-ogre plugin \
     --filename SRUDB.dat \
-    --plugin_config ../dfir-ogre-plugin-windows/configuration/srum.xml \
+    --plugin_config dfir-ogre-plugin-windows/configuration/srum.xml \
     --computer_name HOST01 \
     --output_folder ./output \
     --output_type gzip \

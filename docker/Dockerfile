@@ -9,12 +9,18 @@ RUN python3 -m venv /app/venv
 RUN pip install uv
 ENV PATH="/app/venv/bin:/root/.cargo/bin:${PATH}"
 
-WORKDIR /ogre
-RUN git clone https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git
-RUN git clone https://github.com/ANSSI-FR/dfir-ogre.git
+WORKDIR /ogre/dfir-ogre
+COPY pyproject.toml README.md LICENCE ./
+COPY src/ ./src/
 
 RUN umask 022 && \
-    VIRTUAL_ENV=/app/venv uv pip install /ogre/dfir-ogre
+    UV_PROJECT_ENVIRONMENT=/app/venv uv sync --no-editable
+
+# Copy the descriptors from the exact plugin revision installed above.
+RUN plugin_source="$(python -c 'import tomllib; print(next(p["source"]["git"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "dfir-ogre-plugin-windows"))')" && \
+    git init /ogre/dfir-ogre-plugin-windows && \
+    git -C /ogre/dfir-ogre-plugin-windows fetch --depth 1 "${plugin_source%%[?#]*}" "${plugin_source##*#}" && \
+    git -C /ogre/dfir-ogre-plugin-windows checkout --detach FETCH_HEAD
 
 #Final image using a slim debian
 FROM python:3.13-slim-trixie
