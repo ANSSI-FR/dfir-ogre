@@ -185,6 +185,47 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                     [(name, label) for name, (_, label) in samples.items() if label],
                 )
 
+    def test_bits_routes_primary_stores_with_and_without_index_rows(self):
+        work = Path(self.temp_folder).resolve()
+        inner = work / "GetThis_Additional.7z"
+        main = work / "collection.7z"
+        legacy = (
+            "BITS_QMGR/2480F63E80F615D0_100000000001C_1000000000E05_3_qmgr1.dat_"
+            "{00000000-0000-0000-0000-000000000000}.data"
+        )
+        modern = "sample.data"
+        directory = r"C:\ProgramData\Microsoft\Network\Downloader"
+        index = work / "GetThis.csv"
+        with index.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                ["SampleName", "FullName", "CreationDate", "LastModificationDate", "SnapshotID"]
+            )
+            for name, original in ((modern, "qmgr.db"), ("journal.data", "edb.log")):
+                writer.writerow([name, directory + "\\" + original, "", "", ""])
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.write(index, index.name)
+            for name in (legacy, modern, "journal.data"):
+                archive.writestr(b"sample", name)
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+
+        configuration = Path(__file__).resolve().parents[1] / "configuration"
+        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+            with self.subTest(profile=profile):
+                document = yaml.safe_load((configuration / profile).read_text())
+                mappings = [
+                    load_mapping(rule, 3600, True)
+                    for rule in document["mapping"]
+                    if rule["mapping_label"] == "bits_queue"
+                ]
+                result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
+                self.assertEqual(result.errors, [])
+                self.assertCountEqual(
+                    [(entry.archive_file, entry.original_file) for entry in result.valid_mapping],
+                    [(legacy, None), (modern, directory + r"\qmgr.db")],
+                )
+
     def test_json_archive_definition_requires_unencrypted_archives(self):
         archive_definition = """{
             "id": "{9219B312-D3E5-4CD7-A87E-B21350B01B4B}",

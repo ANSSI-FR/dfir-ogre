@@ -97,6 +97,22 @@ mapping:
     output:
       - timeline
 
+  # BITS ESE queue in the Downloader directory
+  - original_file_pattern: '(?:.*\\)?Microsoft\\Network\\Downloader\\qmgr\.db$'
+    plugin_file: $plugin_folder/bits.xml
+    mapping_label: bits_queue
+    output:
+      - timeline
+      - raw_data
+
+  # Legacy BITS samples retain their names in BITS_QMGR even with an empty GetThis index
+  - archive_file_pattern: '(?:.*/)?BITS_QMGR/(?:qmgr[0-9]+\.dat|[0-9a-f]+_[0-9a-f]+_[0-9a-f]+_[0-9]+_qmgr[0-9]+\.dat_\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}\.data)$'
+    plugin_file: $plugin_folder/bits.xml
+    mapping_label: bits_queue
+    output:
+      - timeline
+      - raw_data
+
   # Chrome download history
   - original_file_pattern: '.*\\(?:Default|Profile [0-9]+|Guest Profile|Opera[^\\]*)\\History$'
     plugin_file: $plugin_folder/chrome_download_history.xml
