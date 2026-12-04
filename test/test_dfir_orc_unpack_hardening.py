@@ -226,6 +226,52 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                     [(legacy, None), (modern, directory + r"\qmgr.db")],
                 )
 
+    def test_wmi_and_ual_companions_are_routed_only_from_expected_locations(self):
+        work = Path(self.temp_folder).resolve()
+        inner = work / "GetThis_Additional.7z"
+        main = work / "collection.7z"
+        wmi = [
+            f"WMI_Filters/2480F63E80F615D0_100000000001C_1000000000E05_3_{name}_"
+            "{00000000-0000-0000-0000-000000000000}.data"
+            for name in ("OBJECTS.DATA", "INDEX.BTR", "MAPPING3.MAP")
+        ]
+        ual = {
+            "current.data": r"C:\Windows\System32\LogFiles\SUM\Current.mdb",
+            "identity.data": r"C:\Windows\System32\LogFiles\SUM\SystemIdentity.mdb",
+        }
+        index = work / "GetThis.csv"
+        with index.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                ["SampleName", "FullName", "CreationDate", "LastModificationDate", "SnapshotID"]
+            )
+            for name, original in ual.items():
+                writer.writerow([name, original, "", "", ""])
+            writer.writerow(["other.data", r"C:\Other\SUM\Current.mdb", "", "", ""])
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.write(index, index.name)
+            for name in (*wmi, *ual, "other.data", "Unrelated/OBJECTS.DATA"):
+                archive.writestr(b"sample", name)
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+
+        configuration = Path(__file__).resolve().parents[1] / "configuration"
+        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+            with self.subTest(profile=profile):
+                document = yaml.safe_load((configuration / profile).read_text())
+                mappings = [
+                    load_mapping(rule, 3600, True)
+                    for rule in document["mapping"]
+                    if rule["mapping_label"] in {"wmi_repository", "ual"}
+                ]
+                result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
+                self.assertEqual(result.errors, [])
+                self.assertCountEqual(
+                    [(entry.archive_file, entry.mapping.mapping_label) for entry in result.valid_mapping],
+                    [(name, "wmi_repository") for name in wmi]
+                    + [(name, "ual") for name in ual],
+                )
+
     def test_json_archive_definition_requires_unencrypted_archives(self):
         archive_definition = """{
             "id": "{9219B312-D3E5-4CD7-A87E-B21350B01B4B}",

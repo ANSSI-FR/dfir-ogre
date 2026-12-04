@@ -411,6 +411,13 @@ mapping:
     output:
       - raw_data
 
+  # Windows Server User Access Logging databases and role metadata
+  - original_file_pattern: '(?:.*\\)?Windows\\System32\\LogFiles\\SUM\\[^\\]+\.mdb$'
+    plugin_file: $plugin_folder/ual.xml
+    mapping_label: ual
+    output:
+      - raw_data
+
   # USNInfo
   - archive_file_pattern: '(.*/)?USNInfo[^/]*\.csv$'
     plugin_file: $plugin_folder/usn_info.xml
@@ -438,6 +445,13 @@ mapping:
     mapping_label: wer
     output:
       - timeline
+
+  # WMI repository components collected by GetThis
+  - archive_file_pattern: '(?:.*/)?WMI_Filters/(?:(?:OBJECTS\.DATA|INDEX\.BTR|MAPPING[1-3]\.MAP)|[0-9a-f]+_[0-9a-f]+_[0-9a-f]+_[0-9]+_(?:OBJECTS\.DATA|INDEX\.BTR|MAPPING[1-3]\.MAP)_\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}\.data)$'
+    plugin_file: $plugin_folder/wmi_repository.xml
+    mapping_label: wmi_repository
+    output:
+      - raw_data
 
   ###############
   #### Hives ####
