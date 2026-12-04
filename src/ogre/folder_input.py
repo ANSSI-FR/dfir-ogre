@@ -3,7 +3,7 @@
 import csv
 import os
 import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Sequence
 
 from .configuration import Configuration, Mapping
@@ -153,7 +153,7 @@ def validate_concrete_folder_outputs(
 
 def _folder_originals(
     root: Path, files: Sequence[Path], errors: list[str]
-) -> dict[str, list[OriginalNameMapping]]:
+) -> tuple[dict[str, list[OriginalNameMapping]], set[str]]:
     available = {path.relative_to(root).as_posix() for path in files}
     originals: dict[str, list[OriginalNameMapping]] = {}
     owners: dict[str, Path] = {}
@@ -193,7 +193,7 @@ def _folder_originals(
             if identity not in seen:
                 seen.add(identity)
                 originals.setdefault(sample, []).append(original)
-    return originals
+    return originals, ambiguous
 
 
 def scan_folder(
@@ -242,7 +242,7 @@ def scan_folder(
 
     collect(root)
     files.sort(key=lambda path: path.relative_to(root).as_posix())
-    originals = _folder_originals(root, files, errors)
+    originals, ambiguous = _folder_originals(root, files, errors)
     preferred = build_original_lookup(
         [original for group in originals.values() for original in group]
     )
@@ -258,15 +258,16 @@ def scan_folder(
                 if mapping.original_file_pattern
                 else [preferred.get(relative)]
             )
+            if not candidates and mapping.match_folder_path and relative not in ambiguous:
+                candidates = [None]
             for original in candidates:
                 if mapping.original_file_pattern:
                     if original is None:
+                        name = str(PureWindowsPath(relative))
+                    else:
+                        name = original.original_name
+                    if mapping.skip_short_name and WINDOWS_SHORT_FILE_PATTERN.match(name):
                         continue
-                    if mapping.skip_short_name and WINDOWS_SHORT_FILE_PATTERN.match(
-                        original.original_name
-                    ):
-                        continue
-                    name = original.original_name
                 else:
                     name = relative
                 if not pattern.match(name):

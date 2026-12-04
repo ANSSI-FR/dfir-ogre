@@ -21,6 +21,7 @@ class Mapping:
     timeout: int
     params: dict[str,Any]
     output: list[str]
+    match_folder_path: bool = False
 
 
 @dataclass
@@ -67,6 +68,7 @@ def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Map
         raise KeyError(f"'output' not found in mapping definition: {dict}")
 
     timeout = dict.pop("timeout", default_timeout)
+    match_folder_path = dict.pop("match_folder_path", False)
 
     return Mapping(
         archive_file_pattern,
@@ -78,6 +80,7 @@ def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Map
         timeout,
         dict,
         output,
+        match_folder_path,
     )
 
 

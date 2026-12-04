@@ -239,6 +239,41 @@ class TestGetThisFolderMapping(TempFolderTestCase):
         self.assertEqual(result.valid_mapping, [])
         self.assertEqual(result.errors, [])
 
+    def test_opt_in_matches_folder_path_only_when_original_metadata_is_absent(self):
+        root = self._root()
+        (root / "Users" / "Alice").mkdir(parents=True)
+        (root / "Users" / "Alice" / "NTUSER.DAT").touch()
+        (root / "Users" / "Bob").mkdir()
+        (root / "Users" / "Bob" / "NTUSER.DAT").touch()
+        write_getthis(
+            root / "GetThis.csv",
+            [[r"Users\Bob\NTUSER.DAT", r"C:\AnUnrelatedFile.txt", "", "", ""]],
+        )
+        mapping = original_mapping(r".*\\NTUSER\.DAT$")
+        mapping.match_folder_path = True
+
+        result = scan_folder(root, [mapping], [])
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual([entry.archive_file for entry in result.valid_mapping], [
+            "Users/Alice/NTUSER.DAT",
+        ])
+        self.assertIsNone(result.valid_mapping[0].original_file)
+
+    def test_opt_in_does_not_use_physical_path_when_getthis_indices_conflict(self):
+        root = self._root()
+        (root / "nested").mkdir()
+        (root / "nested" / "SYSTEM").write_bytes(b"evidence")
+        for folder, sample in ((root, "nested/SYSTEM"), (root / "nested", "SYSTEM")):
+            write_getthis(folder / "GetThis.csv", [[sample, r"C:\config\SYSTEM", "", "", ""]])
+        mapping = original_mapping(r".*\\SYSTEM$")
+        mapping.match_folder_path = True
+
+        result = scan_folder(root, [mapping], [])
+
+        self.assertEqual(result.valid_mapping, [])
+        self.assertTrue(any("Ambiguous" in error for error in result.errors), result.errors)
+
     def test_invalid_csv_reports_error_and_other_collections_still_match(self):
         root = self._root()
         (root / "GetThis.csv").write_text("not,a,valid,index\n")

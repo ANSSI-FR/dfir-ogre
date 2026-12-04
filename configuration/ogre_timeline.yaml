@@ -14,7 +14,7 @@ plugin_folder: dfir-ogre-plugin-windows/configuration/ # configuration folder th
 # log_backup_count: 3
 
 output:
-  timeline:
+  timeline: &timeline_output
     type: file
     format: jsonl
     date_format: iso_utc
@@ -25,6 +25,10 @@ output:
     output_folder: $output_folder
     # /!\ do not change, this config is mandatory for the timeline CLI command
     base_file_name: $mapping_label
+
+  mass_storage_timeline:
+    <<: *timeline_output
+    timeline_include_undated: true
 
 mapping:
   # ActivityCache
@@ -331,12 +335,21 @@ mapping:
     output:
       - timeline
 
-  # List every mass storage devices (USB keys, ...) ever connected, using the System hive
-  - original_file_pattern: '.*\\SYSTEM$'
+  # Mass-storage devices recorded in SYSTEM
+  - original_file_pattern: '(?:.*\\)?SYSTEM$'
+    match_folder_path: true
     plugin_file: $plugin_folder/registry/mass_storage_system.xml
     mapping_label: mass_storage
     output:
       - timeline
+
+  # Mass-storage observations from user profiles, ReadyBoost and SetupAPI
+  - original_file_pattern: '(?:.*\\)?(?:SYSTEM|SOFTWARE|NTUSER\.(?:DAT|MAN)|setupapi\.dev(?:\.[^\\]+)?\.log)$'
+    match_folder_path: true
+    plugin_file: $plugin_folder/registry/mass_storage_evidence.xml
+    mapping_label: mass_storage_evidence
+    output:
+      - mass_storage_timeline
 
   # Network configuration (mostly ip addresses) of the computer, from System hive
   - original_file_pattern: '.*\\SYSTEM$'
