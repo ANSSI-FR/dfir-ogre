@@ -306,6 +306,7 @@ class TestBatchEntryBuilder(TempFolderTestCase):
             original_modification_date="2021-11-30T11:36:20.364000+00:00",
             mapping=mapping,
             vss="{00000000-0000-0000-0000-000000000000}",
+            volume_id="0x00a1",
             error=None,
         )
 
@@ -326,6 +327,7 @@ class TestBatchEntryBuilder(TempFolderTestCase):
             entry.file,
             os.path.abspath(os.path.join(self.temp_folder, "replayed", "input.hive")),
         )
+        self.assertEqual(entry.volume_id, "0x00a1")
         self.assertEqual(entry.run_config.force_snake_case, True)
         self.assertEqual(
             entry.run_config.params["folder"], ".tmp/output/SampleOrc/test"

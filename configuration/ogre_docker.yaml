@@ -139,8 +139,8 @@ mapping:
 
   # Classic Chrome and Edge session snapshots and recently closed tabs
   - original_file_pattern: '(?:.*\\)?(?:Google\\Chrome[^\\]*|Microsoft\\Edge)\\User Data\\(?:Default|Profile [0-9]+|Guest Profile)\\(?:Current|Last) (?:Session|Tabs)$'
-    plugin_file: $plugin_folder/chromium_session.xml
-    mapping_label: chromium_session
+    plugin_file: $plugin_folder/chrome_session.xml
+    mapping_label: browser_session
     output:
       - timeline
       - raw_data
@@ -204,7 +204,7 @@ mapping:
   # Compressed Firefox session snapshots and recovery backups
   - original_file_pattern: '(?:.*\\)?Mozilla\\Firefox\\Profiles\\[^\\]+\\(?:sessionstore[^\\]*\.jsonlz4|sessionstore-backups\\(?:[^\\]+\.jsonlz4(?:-[0-9]+)?|[^\\]+\.baklz4))$'
     plugin_file: $plugin_folder/firefox_session.xml
-    mapping_label: firefox_session
+    mapping_label: browser_session
     output:
       - timeline
       - raw_data

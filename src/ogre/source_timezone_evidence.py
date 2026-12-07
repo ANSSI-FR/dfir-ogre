@@ -5,11 +5,8 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from uuid import UUID
 
-from .getthis_evidence import (
-    getthis_member_identifiers,
-    normalize_snapshot,
-    normalize_volume,
-)
+from dfir_ogre_common import resolve_getthis_sample
+
 from .registry_replay import RegistryEvidence, _member_name, _windows_path
 
 
@@ -52,35 +49,23 @@ class _Capture:
 
 def _capture(evidence: RegistryEvidence) -> _Capture | None:
     windows_path = _local_windows_path(evidence)
-    encoded = getthis_member_identifiers(_member_name(evidence))
+    try:
+        encoded_name, volume, snapshot = resolve_getthis_sample(
+            _member_name(evidence), evidence.volume_id, evidence.snapshot_id
+        )
+        snapshot_id = UUID(snapshot)
+    except ValueError:
+        return None
     if windows_path is None and (
         evidence.original_path
         or evidence.source_kind != "orc"
-        or encoded is None
+        or encoded_name is None
         or evidence.attribute_name
         or (
             evidence.attribute_type is not None
             and evidence.attribute_type.casefold() != "$data"
         )
     ):
-        return None
-    raw_snapshot = (evidence.snapshot_id or "").strip()
-    raw_volume = (evidence.volume_id or "").strip()
-    snapshot = normalize_snapshot(raw_snapshot)
-    volume = normalize_volume(raw_volume)
-    if (raw_snapshot and not snapshot) or (raw_volume and not volume):
-        return None
-    if encoded is not None:
-        encoded_volume, encoded_snapshot = encoded
-        if (volume and volume != encoded_volume) or (
-            snapshot and snapshot != encoded_snapshot
-        ):
-            return None
-        volume = volume or encoded_volume
-        snapshot = snapshot or encoded_snapshot
-    try:
-        snapshot_id = UUID(snapshot)
-    except ValueError:
         return None
     drive = windows_path.drive.casefold() if windows_path else ""
     return _Capture(snapshot_id, volume, drive)

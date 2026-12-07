@@ -332,7 +332,7 @@ output:
         self.assertTrue(conf.temp_folder.startswith( f".tmp/{case}"))
         self.assertEqual(conf.plugin_folder, f"{case}/conf")
 
-    def test_batched_windows_plugin_mappings_include_system_hive(self):
+    def test_timezone_consumers_route_only_their_artifacts(self):
         repository_root = Path(__file__).resolve().parents[1]
         configuration_files = (
             "test/data/ogre_timeline.yaml",
@@ -341,11 +341,6 @@ output:
             "configuration/ogre_timeline.yaml",
             "configuration/ogre_timeline_docker.yaml",
         )
-        expected_patterns = {
-            "lnk": r"(?:.*\.lnk|.*\\SYSTEM)$",
-            "scheduled_tasks": r".*\\(?:SOFTWARE|SYSTEM)$",
-            "shellbags": r".*\\(?:UsrClass\.dat|SYSTEM)$",
-        }
         primary_paths = {
             "lnk": r"C:\Users\alice\Desktop\sample.lnk",
             "scheduled_tasks": r"C:\Windows\System32\config\SOFTWARE",
@@ -365,28 +360,14 @@ output:
                     mapping["mapping_label"]: mapping for mapping in mappings
                 }
 
-                for label, expected_pattern in expected_patterns.items():
-                    actual_pattern = mappings_by_label[label][
-                        "original_file_pattern"
-                    ]
-                    self.assertEqual(actual_pattern, expected_pattern)
-                    compiled = re.compile(actual_pattern, re.IGNORECASE)
-                    self.assertIsNotNone(compiled.match(primary_paths[label]))
-                    self.assertIsNotNone(compiled.match(system_hive))
+                for label, primary_path in primary_paths.items():
+                    pattern = mappings_by_label[label]["original_file_pattern"]
+                    compiled = re.compile(pattern, re.IGNORECASE)
+                    self.assertIsNotNone(compiled.match(primary_path), label)
+                    self.assertIsNone(compiled.match(system_hive), label)
 
-                lnk_mappings = [
-                    mapping
-                    for mapping in mappings
-                    if mapping["plugin_file"].endswith("/lnk_batched.xml")
-                ]
-                system_match_count = sum(
-                    bool(
-                        re.match(
-                            mapping["original_file_pattern"],
-                            system_hive,
-                            re.IGNORECASE,
-                        )
-                    )
-                    for mapping in lnk_mappings
-                )
-                self.assertEqual(system_match_count, 1)
+                for mapping in mappings:
+                    if mapping["plugin_file"].endswith("/lnk_batched.xml"):
+                        self.assertIsNone(re.match(
+                            mapping["original_file_pattern"], system_hive, re.IGNORECASE
+                        ))

@@ -664,6 +664,7 @@ def _match_original_files(
                         source_relative_parent(
                             original_file.sample_name, nested_member
                         ),
+                        volume_id=original_file.volume_id,
                     )
 
                     to_extract = file_to_extract.get(original_file.archive, FilesToExtract())
@@ -929,6 +930,7 @@ def _process_inner_archive_file_names(
                                 original.modification_date
                             )
                             file_mapping.vss = original.vss
+                            file_mapping.volume_id = original.volume_id
 
                         if need_rename(file):
                             renamed_path = rename_file(file)

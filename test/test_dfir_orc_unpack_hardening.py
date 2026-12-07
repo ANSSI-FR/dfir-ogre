@@ -124,30 +124,37 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
         samples = {
             "chrome_session.data": (
                 r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Current Session",
-                "chromium_session",
+                "browser_session",
+                "chrome_session.xml",
             ),
             "edge_tabs.data": (
                 r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Last Tabs",
-                "chromium_session",
+                "browser_session",
+                "chrome_session.xml",
             ),
             "firefox_backup.data": (
                 r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\sessionstore-backups\recovery.baklz4",
-                "firefox_session",
+                "browser_session",
+                "firefox_session.xml",
             ),
             "firefox_upgrade.data": (
                 r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\sessionstore-backups\upgrade.jsonlz4-20260101",
-                "firefox_session",
+                "browser_session",
+                "firefox_session.xml",
             ),
             "chrome_history.data": (
                 r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\History",
                 "browser_history",
+                "chrome_history.xml",
             ),
             "firefox_history.data": (
                 r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\places.sqlite",
                 "browser_history",
+                "firefox_history.xml",
             ),
             "firefox_bookmarks.data": (
                 r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\bookmarkbackups\bookmarks.jsonlz4",
+                None,
                 None,
             ),
         }
@@ -160,7 +167,7 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             writer.writerow(
                 ["SampleName", "FullName", "CreationDate", "LastModificationDate", "SnapshotID"]
             )
-            for name, (path, _) in samples.items():
+            for name, (path, _, _) in samples.items():
                 writer.writerow([name, path, "", "", ""])
         with py7zr.SevenZipFile(inner, "w") as archive:
             archive.write(index, index.name)
@@ -170,19 +177,27 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             archive.write(inner, inner.name)
 
         configuration = Path(__file__).resolve().parents[1] / "configuration"
-        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+        for profile in (
+            "ogre.yaml", "ogre_docker.yaml", "ogre_timeline.yaml", "ogre_timeline_docker.yaml"
+        ):
             with self.subTest(profile=profile):
                 document = yaml.safe_load((configuration / profile).read_text())
                 mappings = [
                     load_mapping(rule, 3600, True)
                     for rule in document["mapping"]
-                    if rule["mapping_label"] in {"chromium_session", "firefox_session", "browser_history"}
+                    if rule["mapping_label"] in {"browser_session", "browser_history"}
                 ]
                 result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
                 self.assertEqual(result.errors, [])
                 self.assertCountEqual(
-                    [(entry.archive_file, entry.mapping.mapping_label) for entry in result.valid_mapping],
-                    [(name, label) for name, (_, label) in samples.items() if label],
+                    [
+                        (
+                            entry.archive_file, entry.mapping.mapping_label,
+                            Path(entry.mapping.plugin_file).name,
+                        )
+                        for entry in result.valid_mapping
+                    ],
+                    [(name, label, plugin) for name, (_, label, plugin) in samples.items() if label],
                 )
 
     def test_bits_routes_primary_stores_with_and_without_index_rows(self):

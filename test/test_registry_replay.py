@@ -166,6 +166,17 @@ class TestRegistryEvidence(TempFolderTestCase):
         self.assertEqual(result.logs, {})
         self.assertEqual(result.reason, "ambiguous")
 
+    def test_encoded_log_from_another_snapshot_cannot_replay_live_hive(self):
+        live = "00000000-0000-0000-0000-000000000000"
+        shadow = "ad540165-003b-42f3-908e-a730fb88ef42"
+        hive = RegistryEvidence(Path("system"), "orc", "host", "GetThis.7z",
+                                "GetThis.csv", "SYSTEM", r"C:\config\SYSTEM", "ab", live)
+        log = replace(hive, member_path=f"ab_1_2_3_SYSTEM.LOG1_{{{shadow}}}.data",
+                      original_path=r"C:\config\SYSTEM.LOG1")
+        result = find_registry_logs(hive, [log])
+        self.assertEqual(result.logs, {})
+        self.assertEqual(result.reason, "incomplete_provenance")
+
     def test_folder_inventory_skips_exclusions_links_and_other_physical_parents(self):
         root = Path(self.temp_folder).resolve()
         for directory in ("config", "CONFIG", "output"):

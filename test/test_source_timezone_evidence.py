@@ -147,6 +147,7 @@ class TestSourceTimezoneEvidence(TestCase):
             for item in selected.valid_mapping
             if item.archive_file.endswith(system)
         )
+        self.assertEqual(mapped_hive.volume_id, "0x00a1")
         self.assertEqual(hive.identity, mapped_hive.registry_evidence.identity)
         self.assertEqual(hive.path, mapped_hive.registry_evidence.path)
         self.assertIsNone(hive.extract)

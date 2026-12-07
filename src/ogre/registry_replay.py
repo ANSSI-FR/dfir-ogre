@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
+from dfir_ogre_common import resolve_getthis_sample
+
 
 _LOG_SUFFIXES = (".log", ".log1", ".log2")
 _HEADER_SIZE = 512
@@ -90,6 +92,22 @@ def _member_name(evidence: RegistryEvidence) -> str:
     return PurePosixPath(evidence.member_path.replace("\\", "/")).name.casefold()
 
 
+def _index_identifiers(
+    evidence: RegistryEvidence, *, check_member: bool
+) -> tuple[str, str] | None:
+    """Index by the declared IDs, then check the candidate filename during selection."""
+    volume = (evidence.volume_id or "").strip()
+    snapshot = (evidence.snapshot_id or "").strip()
+    if not volume or not snapshot:
+        return None
+    member = _member_name(evidence) if check_member else ""
+    try:
+        _, volume, snapshot = resolve_getthis_sample(member, volume, snapshot)
+    except ValueError:
+        return None
+    return volume, snapshot
+
+
 def _names(evidence: RegistryEvidence) -> tuple[str, ...]:
     member = _member_name(evidence)
     if evidence.original_path is None:
@@ -154,7 +172,7 @@ class RegistryEvidenceIndex:
         return (*self._capture_key(evidence, base), PureWindowsPath(evidence.original_path or "").parent)
 
     def _indexed_key(self, evidence: RegistryEvidence, base: str) -> tuple:
-        return (*self._logical_key(evidence, base), _casefold(evidence.volume_id), _casefold(evidence.snapshot_id))
+        return (*self._logical_key(evidence, base), _index_identifiers(evidence, check_member=False))
 
 
 def _windows_path(evidence: RegistryEvidence) -> PureWindowsPath | None:
@@ -195,7 +213,8 @@ def find_registry_logs(
     result = RegistryLogSelection()
     windows_primary = _windows_path(primary) if primary.indexed else None
     primary_reason = primary.provenance_error
-    if primary.indexed and not (windows_primary and primary.volume_id and primary.snapshot_id):
+    identifiers = _index_identifiers(primary, check_member=True) if primary.indexed else None
+    if primary.indexed and not (windows_primary and identifiers):
         primary_reason = primary_reason or "incomplete_provenance"
     base = _names(primary)[0]
     matching: dict[str, list[RegistryEvidence]] = defaultdict(list)
@@ -214,8 +233,8 @@ def find_registry_logs(
                 same_capture and windows_primary is not None and windows_log is not None
                 and windows_log.parent == windows_primary.parent
                 and _log_name(windows_log.name.casefold()) == (base, candidate_slot)
-                and _casefold(primary.volume_id) == _casefold(candidate.volume_id)
-                and _casefold(primary.snapshot_id) == _casefold(candidate.snapshot_id)
+                and identifiers is not None
+                and identifiers == _index_identifiers(candidate, check_member=True)
                 and (not (primary.parent_frn and candidate.parent_frn)
                      or _casefold(primary.parent_frn) == _casefold(candidate.parent_frn))
             )

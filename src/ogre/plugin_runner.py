@@ -215,7 +215,6 @@ def _run_plugin_direct(args, workspace_name=None):
                     return False
                 if staged_path != primary.path:
                     filename = str(staged_path)
-                params["sqlite_wal_managed"] = "true"
 
             runconfig = RunConfiguration([output], False, params)
             if is_batch:

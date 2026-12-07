@@ -44,6 +44,7 @@ class FileMapping:
     error: Optional[str]
     relative_path: str = ""
     registry_evidence: RegistryEvidence | None = None
+    volume_id: str | None = None
 
 
 @dataclass

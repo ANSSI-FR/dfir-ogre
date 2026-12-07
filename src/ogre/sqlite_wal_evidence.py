@@ -5,14 +5,12 @@ from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
-from .getthis_evidence import (
-    getthis_member_identifiers,
-    normalize_snapshot,
-    normalize_volume,
-)
+from dfir_ogre_common import resolve_getthis_sample
+
 from .registry_replay import (
     RegistryEvidence,
     RegistryInputError,
+    _index_identifiers,
     _member_name,
     _physical_parent,
     _windows_path,
@@ -40,20 +38,17 @@ def _check_provenance(evidence: RegistryEvidence) -> None:
             evidence.provenance_error,
             f"Cannot establish provenance of {evidence.member_path}",
         )
-    snapshot = normalize_snapshot(evidence.snapshot_id)
-    encoded = getthis_member_identifiers(_member_name(evidence))
-    if evidence.indexed and not (
-        _windows_path(evidence) and normalize_volume(evidence.volume_id) and snapshot
-    ):
-        raise RegistryInputError(
-            "incomplete_provenance",
-            f"Incomplete SQLite GetThis provenance: {evidence.member_path}",
-        )
-    if encoded and encoded != (normalize_volume(evidence.volume_id), snapshot):
-        raise RegistryInputError(
-            "incomplete_provenance",
-            f"SQLite volume or snapshot conflicts with GetThis member: {evidence.member_path}",
-        )
+    if evidence.indexed:
+        if _windows_path(evidence) and _index_identifiers(evidence, check_member=True):
+            return
+    else:
+        encoded_name, _, _ = resolve_getthis_sample(_member_name(evidence), None, None)
+        if encoded_name is None:
+            return
+    raise RegistryInputError(
+        "incomplete_provenance",
+        f"Missing or conflicting SQLite GetThis provenance: {evidence.member_path}",
+    )
 
 
 class SQLiteWalEvidenceIndex:
@@ -74,8 +69,7 @@ class SQLiteWalEvidenceIndex:
                 *capture,
                 name,
                 PureWindowsPath(evidence.original_path or "").parent,
-                normalize_volume(evidence.volume_id),
-                normalize_snapshot(evidence.snapshot_id),
+                _index_identifiers(evidence, check_member=False),
             )
         return (*capture, name, evidence.container_member, _physical_parent(evidence))
 

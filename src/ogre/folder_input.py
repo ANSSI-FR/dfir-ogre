@@ -341,6 +341,7 @@ def scan_folder(
                         error=None,
                         relative_path=parent,
                         registry_evidence=primary,
+                        volume_id=original.volume_id if original else None,
                     )
                 )
     return UnpackResult(selected, errors, registry_inventory, sqlite_inventory, timezone_inventory)

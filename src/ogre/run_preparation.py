@@ -234,7 +234,6 @@ class BatchEntryBuilder:
         *,
         source_name: str | None = None,
         effective_path: str | None = None,
-        sqlite_wal_managed: bool = False,
         source_timezone_prepared: bool = False,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
@@ -268,8 +267,6 @@ class BatchEntryBuilder:
         params = self.resolver.resolve_mapping_params(
             mapping, archive, source_name=source_name
         )
-        if sqlite_wal_managed:
-            params["sqlite_wal_managed"] = "true"
         if source_timezone_prepared:
             params["source_timezone_prepared"] = "true"
         run_config = RunConfiguration(
@@ -285,6 +282,7 @@ class BatchEntryBuilder:
         entry = BatchEntry(
             os.path.abspath(effective_path or file_mapping.file), run_config, metadata
         )
+        entry.volume_id = file_mapping.volume_id
         if self.name_registry is not None:
             self._pending_output_refresh.append(
                 (entry, output, mapping.force_nake_case, params)
@@ -567,13 +565,12 @@ class MappingRunPlanner:
                         mapping.mapping_label,
                     )
                 )
-            sqlite_wal_managed = (
+            if (
                 parser_definition.accepts_sqlite_wal
                 and self.sqlite_wal is not None
                 and sqlite_wal_evidence is not None
                 and file_mapping.registry_evidence is not None
-            )
-            if sqlite_wal_managed:
+            ):
                 primary = file_mapping.registry_evidence
                 staged_path = self.sqlite_wal.path_for(
                     primary,
@@ -592,7 +589,6 @@ class MappingRunPlanner:
                 selection,
                 source_name=source_name,
                 effective_path=effective_path,
-                sqlite_wal_managed=sqlite_wal_managed,
                 source_timezone_prepared=parser_definition.accepts_source_timezone,
             )
             if source_timezone_evidence is not None and file_mapping.registry_evidence is not None:
