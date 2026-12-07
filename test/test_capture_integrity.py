@@ -10,7 +10,6 @@ from ogre.registry_replay import RegistryEvidence
 from ogre.run_preparation import (
     ArchiveRunPlanner,
     BatchEntryBuilder,
-    ParserSelection,
     PluginDefinition,
     VariableResolver,
 )
@@ -96,9 +95,8 @@ class TestCaptureIntegrity(TempFolderTestCase):
         result = scan_folder(root, [_ALL_DATA], [])
         config, outcome = _configuration(), _outcome()
         builder = BatchEntryBuilder(config, outcome, VariableResolver(config, outcome))
-        selection = ParserSelection("plugin.xml", "Selected", "selected", True)
         entries = [
-            builder.build(str(root), {}, mapping, selection, source_name=root.name)
+            builder.build(str(root), {}, mapping, "Selected", source_name=root.name)
             for mapping in result.valid_mapping
         ]
 

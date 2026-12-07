@@ -199,15 +199,6 @@ class VariableResolver:
         return additional_params
 
 
-@dataclass(frozen=True)
-class ParserSelection:
-    plugin_file: str
-    parser: str
-    module: str
-    batch: bool
-    accepts_recovered_registry: bool = False
-
-
 class BatchEntryBuilder:
     def __init__(
         self,
@@ -232,7 +223,7 @@ class BatchEntryBuilder:
         archive: str,
         archive_outputs: dict[str, OutputConfiguration],
         file_mapping: FileMapping,
-        selection: ParserSelection,
+        parser_name: str,
         *,
         source_name: str | None = None,
         effective_path: str | None = None,
@@ -244,7 +235,7 @@ class BatchEntryBuilder:
             resolved = self.resolver.resolve_run_output(
                 archive_outputs[out_name],
                 mapping.mapping_label,
-                selection.parser,
+                parser_name,
                 file_mapping.file,
                 relative_path=file_mapping.relative_path,
             )
@@ -587,16 +578,9 @@ class MappingRunPlanner:
                 raise Exception(
                     f"plugin '{(parser_name, is_batched)}' not found in the loaded plugins"
                 )
-            selection = ParserSelection(
-                plugin_file,
-                parser_name,
-                parser_definition.module,
-                is_batched,
-                parser_definition.accepts_recovered_registry,
-            )
             effective_path = None
             if (
-                selection.accepts_recovered_registry
+                parser_definition.accepts_recovered_registry
                 and self.registry_replay is not None
                 and registry_evidence is not None
                 and file_mapping.registry_evidence is not None
@@ -630,7 +614,7 @@ class MappingRunPlanner:
                 source,
                 archive_outputs,
                 file_mapping,
-                selection,
+                parser_name,
                 source_name=source_name,
                 effective_path=effective_path,
                 source_timezone_prepared=parser_definition.accepts_source_timezone,

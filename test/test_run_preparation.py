@@ -20,7 +20,6 @@ from ogre.reports import registry_replay_summary
 from ogre.run_preparation import (
     ArchiveRunPlanner,
     BatchEntryBuilder,
-    ParserSelection,
     PluginDefinition,
     RegistryReplayPreparation,
     RunConfigGrouper,
@@ -314,12 +313,7 @@ class TestBatchEntryBuilder(TempFolderTestCase):
             archive="test/data/archive/SampleOrc.7z",
             archive_outputs=archive_outputs,
             file_mapping=file_mapping,
-            selection=ParserSelection(
-                plugin_file="test/plugin_config/void.xml",
-                parser="Void",
-                module="ogre.void_parser",
-                batch=False,
-            ),
+            parser_name="Void",
             effective_path=os.path.join(self.temp_folder, "replayed", "input.hive"),
         )
 
@@ -387,12 +381,7 @@ class TestBatchEntryBuilder(TempFolderTestCase):
                 archive="test/data/archive/SampleOrc.7z",
                 archive_outputs={},
                 file_mapping=file_mapping,
-                selection=ParserSelection(
-                    plugin_file="test/plugin_config/void.xml",
-                    parser="Void",
-                    module="ogre.void_parser",
-                    batch=False,
-                ),
+                parser_name="Void",
             )
 
         self.assertEqual(context.exception.args[0], "missing_output")
@@ -432,23 +421,13 @@ class TestRunConfigGrouper(TestCase):
             "test/data/archive/SampleOrc.7z",
             {"rawjson": archive_output},
             file_mapping,
-            ParserSelection(
-                "test/plugin_config/void.xml",
-                "Void",
-                "ogre.void_parser",
-                False,
-            ),
+            "Void",
         )
         second = builder.build(
             "test/data/archive/SampleOrc.7z",
             {"rawjson": archive_output},
             file_mapping,
-            ParserSelection(
-                "test/plugin_config/void.xml",
-                "Void",
-                "ogre.void_parser",
-                False,
-            ),
+            "Void",
         )
 
         grouper = RunConfigGrouper()
