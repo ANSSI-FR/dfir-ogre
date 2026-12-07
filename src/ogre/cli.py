@@ -4,17 +4,17 @@ Command line interface for DFIR-OGRE.
 
 import argparse
 import logging
-import os
-import shutil
-import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 from tabulate import tabulate
 
 from .archive_runner import handle_orc_archive as _handle_orc_archive
 from .archive_runner import parse_archive as _parse_archive
+from .archive_runner import report_command_line
 from .commands import list_parsers
+from .configuration import build_configuration
 from .folder_runner import handle_folder as _handle_folder
 from .logging import init_logger
 from .plugin_runner import run_plugin as _run_plugin
@@ -246,35 +246,29 @@ def handle_timeline(args):
     path = Path(timeline_folder)
     path.mkdir(parents=True, exist_ok=True)
 
-    with Path( args.configuration).open("r") as f:
-         ogre_yaml = f.read()
-
-    config_dict = yaml.safe_load(ogre_yaml)
-    tmp_folder = config_dict["temp_folder"]
-    Path(tmp_folder).mkdir(parents=True, exist_ok=True)
-
-    data_folder = config_dict["output_folder"]
-    Path(data_folder).mkdir(parents=True, exist_ok=True)
-
     global_vars = {"report_folder": str(timeline_folder)}
     if args.case:
         global_vars["case"] = str(args.case)
+    with Path(args.configuration).open(encoding="utf-8") as source:
+        configuration = build_configuration(yaml.safe_load(source), global_vars)
 
-    report = _parse_archive(
-        args.configuration,
-        args.archive,
-        global_vars,
-        args.password,
-        " ".join(sys.argv),
-        registry_replay=getattr(args, "registry_replay", None),
-    )
-
-    timeline_file = os.path.join(timeline_folder, f"{report.computer}.timeline.csv")
-    tmp_database_folder = os.path.join(tmp_folder, "tempdb")
-    Path(tmp_database_folder).mkdir(parents=True, exist_ok=True)
-
-    logger.info(f"Creating timeline from extracted artefacts: '{timeline_file}'")
-    build_timeline(data_folder,timeline_file,tmp_database_folder)
-
-    shutil.rmtree(tmp_folder, ignore_errors=True)
-    shutil.rmtree(data_folder, ignore_errors=True)
+    output_root = Path(configuration.output_folder)
+    temp_root = Path(configuration.temp_folder).parent
+    output_root.mkdir(parents=True, exist_ok=True)
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with (
+        TemporaryDirectory(dir=output_root, prefix="ogre-timeline-") as data,
+        TemporaryDirectory(dir=temp_root, prefix="ogre-timeline-") as work,
+    ):
+        global_vars.update(output_folder=data, temp_folder=work)
+        report = _parse_archive(
+            args.configuration,
+            args.archive,
+            global_vars,
+            args.password,
+            report_command_line(),
+            registry_replay=getattr(args, "registry_replay", None),
+        )
+        timeline_file = path / f"{report.computer}.timeline.csv"
+        logger.info("Creating timeline from extracted artefacts: '%s'", timeline_file)
+        build_timeline(data, str(timeline_file), str(Path(work) / "tempdb"))

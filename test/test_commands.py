@@ -13,6 +13,16 @@ from . import TEMP_FOLDER
 
 
 class TestCommands(TestCase):
+    def test_list_includes_batch_parser(self):
+        from dfir_ogre_common import OgreBatchedPlugin, PluginDescription
+
+        class ListingBatch(OgreBatchedPlugin):
+            def description(self):
+                return PluginDescription("ListingBatch", "Batch listing fixture")
+
+        commands = [p.get_command() for p in list_parsers("test/data/test_commands.yaml", {})]
+        self.assertEqual(commands.count("ListingBatch"), 1)
+
     def test_commands_list(self):
         conf_file = os.path.join("test", "data", "test_commands.yaml")
         parsers = list_parsers(conf_file,{})
@@ -60,9 +70,9 @@ class TestCommands(TestCase):
 
         runs = runs_result.runs.map.values()
 
-        self.assertEqual(1, len(runs))
+        self.assertEqual({run.mapping_label for run in runs}, {"event", "arp"})
         for run in runs:
-            self.assertEqual(2, len(run.batch_entries))
+            self.assertEqual(1, len(run.batch_entries))
             for batch_entry in run.batch_entries:
                 _ = run_parser(batch_entry, run)
         shutil.rmtree(temp_folder)
@@ -103,9 +113,9 @@ class TestCommands(TestCase):
         if runs_result.errors:
             self.fail(f"{runs_result.errors}")
 
-        self.assertEqual(1, len(runs))
+        self.assertEqual({run.mapping_label for run in runs}, {"event", "arp"})
         for run in runs:
-            self.assertEqual(4, len(run.batch_entries))
+            self.assertEqual(2, len(run.batch_entries))
             for batch_entry in run.batch_entries:
                 metadata = batch_entry.metadata
                 _ = run_parser(batch_entry,run)
@@ -127,10 +137,10 @@ class TestCommands(TestCase):
             print(f"errors: {runs_result.errors}")
             self.fail(f"{runs_result.errors}")
 
-        self.assertEqual(1, len(runs))
+        self.assertEqual({run.mapping_label for run in runs}, {"event", "arp"})
 
         for run in runs:
-            self.assertEqual(4, len(run.batch_entries))
+            self.assertEqual(2, len(run.batch_entries))
             # print(run.metadata["computer_name"])
             for batch_entry in run.batch_entries:
                 metadata = batch_entry.metadata
@@ -161,10 +171,10 @@ class TestCommands(TestCase):
         if runs_result.errors:
             self.fail(f"{runs_result.errors}")
 
-        self.assertEqual(1, len(runs))
+        self.assertEqual({run.mapping_label for run in runs}, {"event", "arp"})
 
         for run in runs:
-            self.assertEqual(4, len(run.batch_entries))
+            self.assertEqual(2, len(run.batch_entries))
             for batch_entry in run.batch_entries:
                 metadata = batch_entry.metadata
                 _ = run_parser(batch_entry,run)

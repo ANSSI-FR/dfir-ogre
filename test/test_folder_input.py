@@ -6,7 +6,7 @@ from unittest import mock
 import yaml
 from dfir_ogre_common import BatchEntry, Metadata, RunConfiguration
 
-from ogre.configuration import Mapping
+from ogre.configuration import Mapping, load_mapping
 from ogre.run_preparation import RunConfigGrouper, RunVariables, VariableResolver
 
 from .hardening_helpers import TempFolderTestCase
@@ -18,6 +18,32 @@ def _mapping(label: str, pattern: str) -> Mapping:
 
 
 class TestFolderScan(TempFolderTestCase):
+    def test_collected_setupapi_routes_to_both_parsers(self):
+        from ogre.folder_input import scan_folder
+
+        root = Path(self.temp_folder)
+        (root / "sample.data").write_text("indexed installation")
+        (root / "setupapi.dev.log").write_text("loose installation")
+        (root / "GetThis.csv").write_text(
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\n"
+            "sample.data,C:\\Windows\\INF\\setupapi.dev.log,,,\n"
+        )
+        profiles = Path(__file__).resolve().parents[1] / "configuration"
+        for profile in ("ogre.yaml", "ogre_docker.yaml", "ogre_timeline.yaml", "ogre_timeline_docker.yaml"):
+            with self.subTest(profile=profile):
+                mappings = [
+                    load_mapping(rule, 3600, True)
+                    for rule in yaml.safe_load((profiles / profile).read_text())["mapping"]
+                    if rule["mapping_label"] in {"setupapi_installation", "mass_storage_evidence"}
+                ]
+                scan = scan_folder(root, mappings, [])
+                self.assertEqual(scan.errors, [])
+                self.assertCountEqual(
+                    [(entry.archive_file, entry.mapping.mapping_label) for entry in scan.valid_mapping],
+                    [("sample.data", "setupapi_installation"), ("sample.data", "mass_storage_evidence"),
+                     ("setupapi.dev.log", "mass_storage_evidence")],
+                )
+
     def test_root_and_nested_regexes_match_relative_paths_in_file_order(self):
         from ogre.folder_input import scan_folder
 

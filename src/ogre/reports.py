@@ -127,8 +127,10 @@ class ReportBuilder:
         parser_result.rows += result.rows
         parser_result.time += result.time_s
 
-        if result.last_error:
-            error = f"{result.num_errors} error(s) occurred while parsing data: '{result.mapping_label}', file: '{file}', parser: '{result.parser}', last error: {result.last_error}"
+        if result.num_errors or result.last_error:
+            error = f"{result.num_errors} error(s) occurred while parsing data: '{result.mapping_label}', file: '{file}', parser: '{result.parser}'"
+            if result.last_error:
+                error += f", last error: {result.last_error}"
             logger.error(error)
             parser_result.errors.append(error)
             self.parsing_errors.append(error)

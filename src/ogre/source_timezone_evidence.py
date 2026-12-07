@@ -12,6 +12,7 @@ from .registry_replay import RegistryEvidence, _member_name, _windows_path
 
 _SYSTEM_PATH = ("windows", "system32", "config", "system")
 _LOOSE_WINDOWS_DIRS = {"windows", "users", "programdata", "documents and settings"}
+_PROFILE_HIVES = {"ntuser.dat", "ntuser.man"}
 
 
 def _local_windows_path(evidence: RegistryEvidence) -> PureWindowsPath | None:
@@ -93,12 +94,7 @@ class SourceTimezoneEvidenceIndex:
 
     @staticmethod
     def _index_key(evidence: RegistryEvidence, snapshot: UUID) -> tuple:
-        # A folder can hold multiple images. A collection index ties samples
-        # together without assuming that independent GetThis exports share a host.
-        folder_index = (
-            evidence.index_member if evidence.source_kind == "folder" else None
-        )
-        return evidence.source_kind, evidence.source_id, folder_index, snapshot
+        return (*evidence.capture_scope, snapshot)
 
     def add(self, evidence: RegistryEvidence) -> None:
         if not self.match(evidence):
@@ -113,33 +109,45 @@ class SourceTimezoneEvidenceIndex:
             installation = _loose_parts(evidence)[:-4]
             self._loose[evidence.source_id, installation].append(evidence)
 
-    def select(self, primary: RegistryEvidence) -> RegistryEvidence | None:
+    def select(
+        self,
+        primary: RegistryEvidence,
+        *,
+        allow_profile_volume: bool = False,
+    ) -> RegistryEvidence | None:
         if primary.provenance_error:
             return None
         if primary.indexed or primary.source_kind == "orc":
             capture = _capture(primary)
             if capture is None:
                 return None
-            candidates = [
+            same_snapshot = self._indexed.get(
+                self._index_key(primary, capture.snapshot), ()
+            )
+            candidates: list[RegistryEvidence] | tuple[RegistryEvidence, ...] = [
                 candidate
-                for candidate_capture, candidate in self._indexed.get(
-                    self._index_key(primary, capture.snapshot), ()
-                )
+                for candidate_capture, candidate in same_snapshot
                 if capture.matches(candidate_capture)
             ]
+            if not candidates and allow_profile_volume and primary.indexed:
+                path = _local_windows_path(primary)
+                if path is not None and path.name.casefold() in _PROFILE_HIVES:
+                    candidates = [candidate for _, candidate in same_snapshot]
         else:
             parts = _loose_parts(primary)
-            installation = next(
-                (
-                    parts[:index]
-                    for index, part in enumerate(parts[:-1])
-                    if part.casefold() in _LOOSE_WINDOWS_DIRS
-                ),
-                None,
-            )
-            if installation is None:
-                return None
-            candidates = self._loose.get((primary.source_id, installation), ())
+            candidates = ()
+            for index in range(len(parts) - 2, -1, -1):
+                directory = parts[index].casefold()
+                if directory not in _LOOSE_WINDOWS_DIRS:
+                    continue
+                candidates = self._loose.get((primary.source_id, parts[:index]), ())
+                if candidates or (
+                    directory == "windows"
+                    and index == len(parts) - 3
+                    and parts[index + 1].casefold() == "inf"
+                ):
+                    # Windows/INF anchors its own installation even when SYSTEM is absent.
+                    break
         unique = tuple(dict.fromkeys(candidates))
         if len(unique) == 1 and not unique[0].provenance_error:
             return unique[0]

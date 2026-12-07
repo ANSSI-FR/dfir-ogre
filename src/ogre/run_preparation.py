@@ -17,6 +17,7 @@ import yaml
 from dfir_ogre_common import (
     BatchEntry,
     Metadata,
+    REGISTRY_REPLAY_MAX_HIVE_BYTES,
     OgreBatchedPlugin,
     OgrePlugin,
     OutputConfiguration,
@@ -45,6 +46,7 @@ from .registry_replay import (
     PreparedRegistryHive,
     RegistryEvidence,
     RegistryEvidenceIndex,
+    RegistryInputError,
     RegistryLogSelection,
     _stable_file,
     prepare_registry_hive,
@@ -283,6 +285,8 @@ class BatchEntryBuilder:
             os.path.abspath(effective_path or file_mapping.file), run_config, metadata
         )
         entry.volume_id = file_mapping.volume_id
+        if source_name is not None and file_mapping.index_member is not None:
+            entry.capture_id = str(Path(archive, file_mapping.index_member))
         if self.name_registry is not None:
             self._pending_output_refresh.append(
                 (entry, output, mapping.force_nake_case, params)
@@ -323,6 +327,7 @@ class PluginDefinition:
     accepts_recovered_registry: bool = False
     accepts_sqlite_wal: bool = False
     accepts_source_timezone: bool = False
+    accepts_system_hive: bool = False
 
     @property
     def module_name(self) -> str:
@@ -342,7 +347,7 @@ class OgreRunConfiguration:
 
 class RunConfigGrouper:
     def __init__(self):
-        self.map: dict[str, OgreRunConfiguration] = {}
+        self.map: dict[tuple[str, str, int], OgreRunConfiguration] = {}
 
     def add(
         self,
@@ -354,11 +359,12 @@ class RunConfigGrouper:
         batch: bool,
         timeout: int,
     ) -> None:
-        entry = self.map.get(plugin_file)
+        key = (plugin_file, mapping_label, timeout)
+        entry = self.map.get(key)
         if entry:
             entry.batch_entries.append(batch_entry)
             return
-        self.map[plugin_file] = OgreRunConfiguration(
+        self.map[key] = OgreRunConfiguration(
             [batch_entry],
             plugin_file,
             mapping_label,
@@ -464,53 +470,91 @@ class MappingRunPlanner:
         self.load_parser = load_parser
         self.registry_replay = registry_replay
         self.sqlite_wal = sqlite_wal
+        self.system_hives: dict[tuple[str, str, str | None, str], Path | None] = {}
         self.source_timezones: dict[tuple[str, str, str | None, str], str | None] = {}
 
-    def needs_source_timezone(
+    def inventory_options(
         self, source: str, *, source_name: str | None = None
-    ) -> bool:
-        if not any(parser.accepts_source_timezone for parser in self.parsers.values()):
-            return False
+    ) -> dict[str, bool]:
+        options = {}
+        seen = set()
         for mapping in self.configuration.mapping:
             plugin_file = self.resolver.resolve_plugin_file(
                 mapping, source, source_name=source_name
             )
+            if plugin_file in seen:
+                continue
+            seen.add(plugin_file)
             try:
                 parser_name, _ = self.load_parser(plugin_file)
             except Exception:
                 # The descriptor will be validated normally if it is selected.
                 continue
             definition = self.parsers.get(parser_name)
-            if definition is not None and definition.accepts_source_timezone:
-                return True
-        return False
+            if definition is None:
+                continue
+            needs_system = definition.accepts_source_timezone or definition.accepts_system_hive
+            if needs_system:
+                options["source_timezone"] = True
+            if self.registry_replay is not None and (definition.accepts_recovered_registry or needs_system):
+                options["registry_replay"] = True
+            if self.sqlite_wal is not None and definition.accepts_sqlite_wal:
+                options["sqlite_wal"] = True
+        return options
 
-    def _resolve_source_timezone(
+    @staticmethod
+    def _check_system_hive_size(hive: RegistryEvidence, size: int) -> None:
+        if size > REGISTRY_REPLAY_MAX_HIVE_BYTES:
+            raise RegistryInputError(
+                "limit_exceeded", "SYSTEM hive exceeds the registry size limit"
+            )
+        if hive.declared_size not in (None, size):
+            raise RegistryInputError(
+                "input_changed", "SYSTEM hive size differs from the inventory"
+            )
+
+    def _prepare_system_hive(
         self,
         hive: RegistryEvidence,
         registry_evidence: RegistryEvidenceIndex | None,
         mapping_label: str,
-    ) -> None:
+    ) -> Path | None:
+        if hive.identity not in self.system_hives:
+            path = None
+            try:
+                if hive.declared_size is not None:
+                    self._check_system_hive_size(hive, hive.declared_size)
+                if hive.extract is not None:
+                    hive.extract([hive])
+                with _stable_file(hive) as (_, size):
+                    self._check_system_hive_size(hive, size)
+                    effective = hive.path
+                    if self.registry_replay is not None and registry_evidence is not None:
+                        effective = self.registry_replay.path_for(
+                            hive, lambda: registry_evidence.select(hive), mapping_label
+                        )
+                path = effective
+            except (OSError, RuntimeError) as error:
+                logger.warning("Cannot prepare SYSTEM hive %s: %s", hive.member_path, error)
+            self.system_hives[hive.identity] = path
+        return self.system_hives[hive.identity]
+
+    def _resolve_source_timezone(self, hive: RegistryEvidence, path: Path | None) -> None:
         if hive.identity in self.source_timezones:
             return
         timezone_name = None
-        try:
-            if hive.extract is not None:
-                hive.extract([hive])
-            path = hive.path
-            if self.registry_replay is not None and registry_evidence is not None:
-                path = self.registry_replay.path_for(
-                    hive, lambda: registry_evidence.select(hive), mapping_label
+        if path is not None:
+            try:
+                with _stable_file(hive) as (_, size):
+                    self._check_system_hive_size(hive, size)
+                    resolved = read_source_timezone_with_timeout(
+                        path, self.configuration.default_timeout
+                    )
+                timezone_name = resolved
+            except (OSError, RuntimeError) as error:
+                logger.warning(
+                    "Cannot resolve source timezone from %s: %s", hive.member_path, error
                 )
-            with _stable_file(hive):
-                resolved = read_source_timezone_with_timeout(
-                    path, self.configuration.default_timeout
-                )
-            timezone_name = resolved
-        except (OSError, RuntimeError) as error:
-            logger.warning(
-                "Cannot resolve source timezone from %s: %s", hive.member_path, error
-            )
         self.source_timezones[hive.identity] = timezone_name
 
     def add_source(
@@ -591,12 +635,23 @@ class MappingRunPlanner:
                 effective_path=effective_path,
                 source_timezone_prepared=parser_definition.accepts_source_timezone,
             )
+            if parser_definition.accepts_system_hive:
+                batch_entry.system_hive_prepared = True
             if source_timezone_evidence is not None and file_mapping.registry_evidence is not None:
-                hive = source_timezone_evidence.select(file_mapping.registry_evidence)
+                primary = file_mapping.registry_evidence
+                hive = source_timezone_evidence.select(primary)
                 if hive is not None:
                     timezone_inputs.append((batch_entry, hive.identity))
                     if parser_definition.accepts_source_timezone:
-                        self._resolve_source_timezone(hive, registry_evidence, mapping.mapping_label)
+                        path = self._prepare_system_hive(hive, registry_evidence, mapping.mapping_label)
+                        self._resolve_source_timezone(hive, path)
+                if parser_definition.accepts_system_hive:
+                    system = hive or source_timezone_evidence.select(primary, allow_profile_volume=True)
+                    if system is not None:
+                        path = self._prepare_system_hive(system, registry_evidence, mapping.mapping_label)
+                        if path is not None:
+                            batch_entry.system_hive = str(path)
+                            batch_entry.system_hive_source = system.original_path or system.member_path
             runs.add(
                 batch_entry,
                 plugin_file,
@@ -607,7 +662,6 @@ class MappingRunPlanner:
                 mapping.timeout,
             )
 
-
         for entry, identity in timezone_inputs:
             if timezone_name := self.source_timezones.get(identity):
                 metadata = entry.metadata
@@ -616,10 +670,8 @@ class MappingRunPlanner:
         return errors
 
 
-def _sqlite_wal_preparation(
-    configuration: Configuration, parsers: dict[str, PluginDefinition],
-) -> SQLiteWalPreparation | None:
-    if configuration.sqlite_wal and any(parser.accepts_sqlite_wal for parser in parsers.values()):
+def _sqlite_wal_preparation(configuration: Configuration) -> SQLiteWalPreparation | None:
+    if configuration.sqlite_wal:
         return SQLiteWalPreparation(Path(configuration.temp_folder))
     return None
 
@@ -664,7 +716,7 @@ class ArchiveRunPlanner:
             if self.registry_replay
             else None
         )
-        wal_preparation = _sqlite_wal_preparation(self.configuration, self.parsers)
+        wal_preparation = _sqlite_wal_preparation(self.configuration)
         mapping_planner = MappingRunPlanner(
             self.configuration,
             self.parsers,
@@ -675,19 +727,9 @@ class ArchiveRunPlanner:
             sqlite_wal=wal_preparation,
         )
 
-        build_inventory = self.registry_replay and any(
-            parser.accepts_recovered_registry for parser in self.parsers.values()
-        )
-        unpack_options = {"registry_replay": True} if build_inventory else {}
-        if wal_preparation is not None:
-            unpack_options["sqlite_wal"] = True
         for archive in self.outcome.archives:
             last_archive = archive
-            source_options = unpack_options.copy()
-            if mapping_planner.needs_source_timezone(archive):
-                source_options["source_timezone"] = True
-                if self.registry_replay:
-                    source_options["registry_replay"] = True
+            source_options = mapping_planner.inventory_options(archive)
             unpacked = self.unpack(
                 archive,
                 self.password,
@@ -768,34 +810,40 @@ def load_plugin_parser(plugin_file: str) -> tuple[str, bool]:
     return plugin_parser
 
 
-def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
+def discover_plugins(plugin_prefixes: list[str]):
+    """Yield each registered description, its module and execution mode."""
+    prefixes = tuple(plugin_prefixes)
     for _, name, _ in pkgutil.iter_modules():
-        for prefix in plugin_prefixes:
-            if name.startswith(prefix):
-                importlib.import_module(name)
+        if name.startswith(prefixes):
+            importlib.import_module(name)
 
-    parser_dict: dict[str, PluginDefinition] = {}
-
+    modules = {}
     for base_class, batch in ((OgrePlugin, False), (OgreBatchedPlugin, True)):
         for parser in base_class.__subclasses__():
-            module_name = parser.__module__
             description = parser().description()
-            parser_name = description.get_command()
-            entry = parser_dict.get(parser_name)
-            if entry:
+            name = description.get_command()
+            if name in modules:
                 raise KeyError(
-                    f"Parser name: '{parser_name}' from module: '{module_name}' is already defined in module: '{entry}'"
+                    f"Parser name: '{name}' from module: '{parser.__module__}' "
+                    f"is already defined in module: '{modules[name]}'"
                 )
-            parser_dict[parser_name] = PluginDefinition(
-                parser_name,
-                module_name,
-                batch,
-                getattr(description, "accepts_recovered_registry", False) is True,
-                getattr(description, "accepts_sqlite_wal", False) is True,
-                getattr(description, "accepts_source_timezone", False) is True,
-            )
+            modules[name] = parser.__module__
+            yield description, parser.__module__, batch
 
-    return parser_dict
+
+def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
+    return {
+        description.get_command(): PluginDefinition(
+            description.get_command(),
+            module,
+            batch,
+            getattr(description, "accepts_recovered_registry", False) is True,
+            getattr(description, "accepts_sqlite_wal", False) is True,
+            getattr(description, "accepts_source_timezone", False) is True,
+            getattr(description, "accepts_system_hive", False) is True,
+        )
+        for description, module, batch in discover_plugins(plugin_prefixes)
+    }
 
 
 @dataclass
@@ -874,12 +922,7 @@ def prepare_runs(
     try:
         plan = planner.plan()
     except BaseException:
-        if (
-            registry_replay
-            or context.configuration.sqlite_wal
-            or any(parser.accepts_source_timezone for parser in context.parsers.values())
-        ):
-            shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
+        shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
         raise
     return PrepareRunResult(
         plan.last_archive,
@@ -924,12 +967,8 @@ def prepare_folder_runs(
     )
     report_folder = resolver.resolve_report_folder()
     exclusions = plan_folder_exclusions(root, configuration, resolver, conf_file)
-    wal_preparation = _sqlite_wal_preparation(configuration, parsers)
-    if registry_replay or wal_preparation is not None:
-        init_logger(conf_file)
-    build_inventory = registry_replay and any(
-        parser.accepts_recovered_registry for parser in parsers.values()
-    )
+    wal_preparation = _sqlite_wal_preparation(configuration)
+
     def folder_metadata(_source: str, file_mapping: FileMapping) -> Metadata:
         metadata = Metadata(effective_computer)
         metadata.folder = root.name
@@ -959,15 +998,10 @@ def prepare_folder_runs(
         registry_replay=replay_preparation,
         sqlite_wal=wal_preparation,
     )
-    needs_timezone = mapping_planner.needs_source_timezone(str(root), source_name=root.name)
-    scan_options = {"sqlite_wal": True} if wal_preparation is not None else {}
-    if needs_timezone:
-        scan_options["source_timezone"] = True
-    scanned = scan_folder(
-        root, configuration.mapping, exclusions,
-        registry_replay=build_inventory or (registry_replay and needs_timezone),
-        **scan_options,
-    )
+    scan_options = mapping_planner.inventory_options(str(root), source_name=root.name)
+    if scan_options:
+        init_logger(conf_file)
+    scanned = scan_folder(root, configuration.mapping, exclusions, **scan_options)
     errors = list(scanned.errors)
     if not scanned.valid_mapping:
         errors.append(f"No files matched mapping rules in folder '{root}'")
@@ -986,7 +1020,7 @@ def prepare_folder_runs(
         builder.finalize_output_names()
         validate_concrete_folder_outputs(root, runs, exclusions)
     except BaseException:
-        if registry_replay or wal_preparation is not None or needs_timezone:
+        if scan_options:
             shutil.rmtree(configuration.temp_folder, ignore_errors=True)
         raise
 

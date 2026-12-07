@@ -89,6 +89,73 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             result.errors,
         )
 
+    def test_missing_nested_getthis_sample_is_an_extraction_error(self):
+        work = Path(self.temp_folder)
+        inner = work / "inner.7z"
+        main = work / "main.7z"
+        index = work / "GetThis.csv"
+        index.write_text(
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\r\n"
+            "missing.data,C:\\Windows\\missing.txt,,,\r\n"
+            "present.data,C:\\Windows\\present.txt,,,\r\n"
+        )
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.write(index, index.name)
+            archive.writestr(b"present", "present.data")
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+        mapping = [
+            load_mapping(
+                {"original_file_pattern": r".*\.txt$", "plugin_file": "unused.xml",
+                 "mapping_label": "text", "output": ["raw_data"]},
+                3600, True,
+            )
+        ]
+        result = unpack_dfir_orc(str(main), None, None, mapping, str(work / "output"))
+        (mapped,) = result.valid_mapping
+        self.assertEqual(Path(mapped.file).read_bytes(), b"present")
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("missing.data", result.errors[0])
+
+    def test_root_getthis_routes_original_names_and_attaches_provenance(self):
+        work = Path(self.temp_folder)
+        main = work / "main.7z"
+        original = r"C:\Windows\example.txt"
+        index = work / "GetThis.csv"
+        index.write_text(
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\r\n"
+            f"sample.data,{original},,,\r\n"
+        )
+        sample = work / "sample.data"
+        sample.write_bytes(b"sample")
+        with py7zr.SevenZipFile(main, "w", password="root") as archive:
+            archive.write(index, "collected/GetThis.csv")
+            archive.write(sample, "collected/sample.data")
+        mapping = [
+            load_mapping(
+                {key: pattern, "plugin_file": "unused.xml",
+                 "mapping_label": key, "output": ["raw_data"]},
+                3600, True,
+            )
+            for key, pattern in (
+                ("original_file_pattern", r".*\.txt$"),
+                ("archive_file_pattern", r"collected/sample\.data$"),
+            )
+        ]
+        result = unpack_dfir_orc(
+            str(main), "root", None, mapping, str(work / "output")
+        )
+        self.assertEqual(result.errors, [])
+        self.assertCountEqual(
+            [entry.mapping.mapping_label for entry in result.valid_mapping],
+            ["original_file_pattern", "archive_file_pattern"],
+        )
+        for entry in result.valid_mapping:
+            self.assertEqual(entry.original_file, original)
+            self.assertEqual(entry.archive_name, "")
+            self.assertEqual(entry.relative_path, "collected")
+            self.assertEqual(Path(entry.file).read_bytes(), b"sample")
+
     def test_shipped_profiles_route_legacy_setupapi_with_empty_getthis_index(self):
         work = Path(self.temp_folder)
         inner = work / "GetThis_Additional.7z"
@@ -106,7 +173,7 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             archive.write(inner, inner.name)
 
         configuration = Path(__file__).resolve().parents[1] / "configuration"
-        for profile in ("ogre.yaml", "ogre_docker.yaml"):
+        for profile in ("ogre.yaml", "ogre_docker.yaml", "ogre_timeline.yaml", "ogre_timeline_docker.yaml"):
             with self.subTest(profile=profile):
                 document = yaml.safe_load((configuration / profile).read_text())
                 mappings = [
@@ -115,6 +182,10 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                     if rule["mapping_label"] == "setupapi_installation"
                 ]
                 result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
+                expected_outputs = ["timeline"] if "timeline" in profile else ["timeline", "raw_data"]
+                self.assertEqual(len(mappings), 2)
+                for mapping in mappings:
+                    self.assertCountEqual(mapping.output, expected_outputs)
                 (matched,) = result.valid_mapping
                 self.assertEqual(matched.archive_file, member)
                 self.assertIsNone(matched.original_file)
@@ -141,6 +212,11 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                 r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\sessionstore-backups\upgrade.jsonlz4-20260101",
                 "browser_session",
                 "firefox_session.xml",
+            ),
+            "chrome_manifest.data": (
+                r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Extensions\abcdefghijklmnopabcdefghijklmnop\1\manifest.json",
+                "chrome_extension",
+                "chrome_extension.xml",
             ),
             "chrome_history.data": (
                 r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\History",
@@ -185,7 +261,7 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                 mappings = [
                     load_mapping(rule, 3600, True)
                     for rule in document["mapping"]
-                    if rule["mapping_label"] in {"browser_session", "browser_history"}
+                    if rule["mapping_label"] in {"browser_session", "browser_history", "chrome_extension"}
                 ]
                 result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
                 self.assertEqual(result.errors, [])
@@ -197,7 +273,11 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                         )
                         for entry in result.valid_mapping
                     ],
-                    [(name, label, plugin) for name, (_, label, plugin) in samples.items() if label],
+                    [
+                        (name, label, plugin)
+                        for name, (_, label, plugin) in samples.items()
+                        if label and not ("timeline" in profile and label == "chrome_extension")
+                    ],
                 )
 
     def test_bits_routes_primary_stores_with_and_without_index_rows(self):

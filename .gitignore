@@ -7,7 +7,6 @@ wheels/
 *.egg-info
 .ruff_cache
 .coverage
-uv.lock
 .tmp/
 .worktrees/
 htmlcov/

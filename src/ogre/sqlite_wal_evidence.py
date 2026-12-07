@@ -63,7 +63,7 @@ class SQLiteWalEvidenceIndex:
 
     @staticmethod
     def _key(evidence: RegistryEvidence, name: str) -> tuple[object, ...]:
-        capture = (evidence.source_kind, evidence.source_id)
+        capture = evidence.capture_scope
         if evidence.indexed:
             return (
                 *capture,

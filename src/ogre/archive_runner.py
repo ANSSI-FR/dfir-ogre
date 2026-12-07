@@ -15,6 +15,23 @@ from .run_preparation import PrepareRunResult, prepare_runs
 logger = logging.getLogger(__name__)
 
 
+def report_command_line() -> str:
+    """Hide the archive password, including abbreviated argparse options."""
+    arguments = iter(sys.argv)
+    redacted = []
+    for argument in arguments:
+        option, equals, _ = argument.partition("=")
+        if len(option) > 2 and option.startswith("--") and "--password".startswith(option):
+            if equals:
+                redacted.append(f"{option}=<redacted>")
+            else:
+                next(arguments, None)
+                redacted.extend((option, "<redacted>"))
+        else:
+            redacted.append(argument)
+    return " ".join(redacted)
+
+
 def handle_orc_archive(args):
     init_logger(args.configuration)
     if args.case:
@@ -27,7 +44,7 @@ def handle_orc_archive(args):
         args.archive,
         global_vars,
         args.password,
-        " ".join(sys.argv),
+        report_command_line(),
         registry_replay=getattr(args, "registry_replay", None),
     )
 

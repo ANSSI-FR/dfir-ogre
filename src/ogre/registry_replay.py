@@ -51,6 +51,13 @@ class RegistryEvidence:
         return self.source_kind, self.source_id, self.container_member, self.member_path
 
     @property
+    def capture_scope(self) -> tuple[str, str, str | None]:
+        # A folder may contain several independent GetThis exports. An ORC
+        # archive, by contrast, can split one collection across subarchives.
+        index = self.index_member if self.source_kind == "folder" else None
+        return self.source_kind, self.source_id, index
+
+    @property
     def indexed(self) -> bool:
         return self.index_member is not None or self.original_path is not None
 
@@ -163,7 +170,7 @@ class RegistryEvidenceIndex:
 
     @staticmethod
     def _capture_key(evidence: RegistryEvidence, base: str) -> tuple:
-        return evidence.source_kind, evidence.source_id, base
+        return (*evidence.capture_scope, base)
 
     def _physical_key(self, evidence: RegistryEvidence, base: str) -> tuple:
         return (*self._capture_key(evidence, base), evidence.container_member, _physical_parent(evidence))
@@ -224,7 +231,7 @@ def find_registry_logs(
         candidate_slot = _candidate_slot(base, candidate)
         if candidate_slot is None:
             continue
-        same_capture = (candidate.source_kind, candidate.source_id) == (primary.source_kind, primary.source_id)
+        same_capture = candidate.capture_scope == primary.capture_scope
         same_container = same_capture and candidate.container_member == primary.container_member
         same_parent = same_container and _physical_parent(candidate) == primary_parent
         if primary.indexed:

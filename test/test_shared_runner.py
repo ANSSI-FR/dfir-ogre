@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,11 +40,18 @@ class TestSharedRunner(TempFolderTestCase):
         self.assertEqual(report.run_results, [])
         self.assertIsNone(report.orc_id)
 
+    def test_report_records_error_count_without_a_last_error(self):
+        result = create_run_result("events", "Parser", "test", "now", {})
+        result.num_errors = 2
+        builder = archive_runner.ReportBuilder("now", "cmd", "host", None, "out")
+        builder.add_result(result, "events")
+        self.assertIn("2 error(s)", builder.get_report().parsing_errors[0])
+
     def test_existing_result_aggregation_is_used_for_prepared_run(self):
         from ogre.archive_runner import execute_prepared_runs
 
         prepared = self._prepared(orc_id="orc-1", errors=["scan warning"])
-        prepared.runs.map["plugin.xml"] = OgreRunConfiguration(
+        prepared.runs.map[("plugin.xml", "event", 10)] = OgreRunConfiguration(
             [mock.Mock(file="/evidence/a.evtx")],
             "plugin.xml",
             "event",
@@ -127,12 +135,61 @@ class TestSharedRunner(TempFolderTestCase):
 
         self.assertFalse(temp_child.exists())
 
+    def test_archive_report_command_redacts_both_password_forms(self):
+        for password_args in (["--password", "example-secret"], ["--password=example-secret"]):
+            argv = ["ogre", "orc", "--archive", "collection.7z", "--configuration", "settings", *password_args]
+            with (
+                mock.patch("sys.argv", argv),
+                mock.patch("ogre.archive_runner.init_logger"),
+                mock.patch("ogre.archive_runner.parse_archive") as parse,
+            ):
+                cli.main()
+            self.assertEqual(parse.call_args.args[3], "example-secret")
+            self.assertNotIn("example-secret", parse.call_args.args[4])
+            self.assertIn("collection.7z", parse.call_args.args[4])
+
+    def test_timeline_uses_only_this_runs_records_and_preserves_configured_roots(self):
+        root = Path(self.temp_folder).resolve()
+        output = root / "O'Brien" / "data"
+        temporary = root / "O'Brien" / "temp"
+        timeline = root / "O'Brien" / "timeline"
+        row = dict(timestamp="2025", timestamp_meaning="event", data_type="test",
+                   related_user="", description="ours", additional_description="")
+        output.mkdir(parents=True)
+        temporary.mkdir(parents=True)
+        (output / "other.test.jsonl").write_text(json.dumps(dict(row, description="other")))
+        (temporary / "keep").touch()
+        config = root / "settings.yaml"
+        config.write_text(json.dumps({
+            "output_folder": str(root / "$case" / "data"),
+            "temp_folder": str(root / "$case" / "temp"),
+            "plugin_folder": str(root),
+        }))
+        def parse_archive(config, archive, variables, password, command_line, **kwargs):
+            self.assertNotIn("example-secret", command_line)
+            destination = Path(variables["output_folder"])
+            self.assertEqual(destination.parent, output)
+            (destination / "this.test.jsonl").write_text(json.dumps(row))
+            return SimpleNamespace(computer="host")
+
+        argv = ["ogre", "timeline", "--archive", "collection.7z", "--configuration",
+                str(config), "--timeline_folder", str(timeline), "--case", "O'Brien",
+                "--password=example-secret"]
+        with mock.patch("sys.argv", argv), mock.patch("ogre.cli._parse_archive", side_effect=parse_archive):
+            cli.main()
+
+        with (timeline / "host.timeline.csv").open() as source:
+            self.assertEqual([r["description"] for r in csv.DictReader(source)], ["ours"])
+        self.assertEqual([p.name for p in output.iterdir()], ["other.test.jsonl"])
+        self.assertEqual([p.name for p in temporary.iterdir()], ["keep"])
+
     def test_timeline_enables_replay_during_archive_parsing(self):
         root = Path(self.temp_folder)
         config = root / "config.yaml"
         config.write_text(json.dumps({
             "output_folder": str(root / "extracted"),
             "temp_folder": str(root / "temp"),
+            "plugin_folder": str(root),
         }))
         timeline = root / "timeline"
         argv = [

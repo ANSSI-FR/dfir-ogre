@@ -216,6 +216,7 @@ class TestGetThisFolderMapping(TempFolderTestCase):
             self.assertEqual(entry.original_creation_date, "2026-01-01T00:00:00Z")
             self.assertEqual(entry.vss, prefix)
             self.assertEqual(entry.relative_path, f"{prefix}/WER")
+            self.assertEqual(entry.index_member, f"{prefix}/getthis.CSV")
 
     def test_short_names_are_skipped_per_mapping_and_not_used_for_archive_metadata(self):
         root = self._root()

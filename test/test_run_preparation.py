@@ -399,6 +399,15 @@ class TestBatchEntryBuilder(TempFolderTestCase):
 
 
 class TestRunConfigGrouper(TestCase):
+    def test_same_xml_groups_only_matching_mapping_labels_and_timeouts(self):
+        grouper = RunConfigGrouper()
+        for label, timeout in [("first", 1), ("second", 1), ("first", 2), ("first", 1)]:
+            grouper.add(Mock(), "plugin.xml", label, "module", "parser", True, timeout)
+        self.assertEqual(
+            [(run.mapping_label, run.timeout, len(run.batch_entries)) for run in grouper.map.values()],
+            [("first", 1, 2), ("second", 1, 1), ("first", 2, 1)],
+        )
+
     def test_grouper_preserves_existing_plugin_file_grouping_contract(self):
         config = _configuration()
         outcome = _outcome()
@@ -463,7 +472,7 @@ class TestRunConfigGrouper(TestCase):
         )
 
         self.assertEqual(len(grouper.map), 1)
-        run = grouper.map["test/plugin_config/void.xml"]
+        run = next(iter(grouper.map.values()))
         self.assertEqual(len(run.batch_entries), 2)
         self.assertEqual(run.plugin_file, "test/plugin_config/void.xml")
         self.assertEqual(run.mapping_label, "text_output")
@@ -549,7 +558,8 @@ class TestArchiveRunPlanner(TempFolderTestCase):
         self.assertTrue(unpack.call_args.kwargs["source_timezone"])
         read.assert_called_once_with(hive.path, config.default_timeout)
         self.assertEqual(result.errors, [])
-        self.assertFalse(result.runs.map["setupapi.xml"].batch)
+        setupapi_key = ("setupapi.xml", timezone_mapping.mapping_label, timezone_mapping.timeout)
+        self.assertFalse(result.runs.map[setupapi_key].batch)
         self.assertEqual(
             [
                 entry.metadata.source_timezone
@@ -558,7 +568,7 @@ class TestArchiveRunPlanner(TempFolderTestCase):
             ],
             ["Europe/Paris"] * 3,
         )
-        for entry in result.runs.map["setupapi.xml"].batch_entries:
+        for entry in result.runs.map[setupapi_key].batch_entries:
             self.assertEqual(entry.run_config.params["source_timezone_override"], "UTC")
             self.assertEqual(
                 entry.run_config.params["source_timezone_prepared"], "true"
@@ -573,9 +583,9 @@ class TestArchiveRunPlanner(TempFolderTestCase):
         ):
             result = planner.plan()
         self.assertEqual(result.errors, [])
-        self.assertEqual(len(result.runs.map["setupapi.xml"].batch_entries), 2)
+        self.assertEqual(len(result.runs.map[setupapi_key].batch_entries), 2)
         self.assertIsNone(
-            result.runs.map["setupapi.xml"].batch_entries[0].metadata.source_timezone
+            result.runs.map[setupapi_key].batch_entries[0].metadata.source_timezone
         )
 
     def test_planner_collects_unpack_errors_and_groups_valid_mappings(self):
@@ -621,7 +631,7 @@ class TestArchiveRunPlanner(TempFolderTestCase):
 
         self.assertEqual(result.errors, ["extract warning"])
         self.assertEqual(len(result.runs.map), 1)
-        run = result.runs.map["test/plugin_config/void.xml"]
+        run = next(iter(result.runs.map.values()))
         self.assertEqual(run.parser, "Void")
         self.assertEqual(run.module, "ogre.void_parser")
         self.assertEqual(len(run.batch_entries), 1)
@@ -754,20 +764,16 @@ class TestRunPreparationOrchestration(TempFolderTestCase):
         self.assertEqual(result.computer, "SampleOrc")
         self.assertEqual(result.output_folder, ".tmp/output")
         self.assertEqual(result.report_folder, ".tmp/output")
-        self.assertEqual(len(result.runs.map), 1)
+        by_label = {run.mapping_label: run for run in result.runs.map.values()}
+        self.assertEqual(set(by_label), {"arp", "event"})
+        for run in by_label.values():
+            self.assertEqual(run.parser, "Void")
+            self.assertEqual(run.module, "ogre.void_parser")
+            self.assertFalse(run.batch)
+            self.assertEqual(len(run.batch_entries), 1)
 
-        run = next(iter(result.runs.map.values()))
-        self.assertEqual(run.mapping_label, "arp")
-        self.assertEqual(run.parser, "Void")
-        self.assertEqual(run.module, "ogre.void_parser")
-        self.assertFalse(run.batch)
-        self.assertEqual(len(run.batch_entries), 2)
-
-        archive_entry = next(
-            entry
-            for entry in run.batch_entries
-            if entry.metadata.archive_filename == "arp_cache.txt"
-        )
+        archive_entry, = by_label["arp"].batch_entries
+        self.assertEqual(archive_entry.metadata.archive_filename, "arp_cache.txt")
         self.assertEqual(archive_entry.metadata.computer, "SampleOrc")
         self.assertEqual(archive_entry.metadata.archive, "SampleOrc.7z")
         self.assertIsNone(archive_entry.metadata.subarchive)
@@ -775,9 +781,7 @@ class TestRunPreparationOrchestration(TempFolderTestCase):
         self.assertEqual(archive_entry.run_config.output[0].output_folder, "event")
         self.assertEqual(archive_entry.run_config.output[0].base_file_name, "test")
 
-        original_entry = next(
-            entry for entry in run.batch_entries if entry.metadata.original_filename
-        )
+        original_entry, = by_label["event"].batch_entries
         self.assertEqual(original_entry.metadata.computer, "SampleOrc")
         self.assertEqual(original_entry.metadata.archive, "SampleOrc.7z")
         self.assertEqual(original_entry.metadata.subarchive, "Event.7z")

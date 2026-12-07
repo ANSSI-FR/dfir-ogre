@@ -45,6 +45,7 @@ class FileMapping:
     relative_path: str = ""
     registry_evidence: RegistryEvidence | None = None
     volume_id: str | None = None
+    index_member: str | None = None
 
 
 @dataclass

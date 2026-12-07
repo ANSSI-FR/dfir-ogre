@@ -56,7 +56,8 @@ def run_parser(entry: BatchEntry, config: OgreRunConfiguration) -> RunResult:
         )
         apply_report_to_result(run_result, report)
     except Exception as error:
-        run_result.last_error = f"{error}"
+        run_result.num_errors += 1
+        run_result.last_error = str(error) or type(error).__name__
     end = time.time()
 
     return finalize_run_result(run_result, end - start)
@@ -82,7 +83,8 @@ def run_batch_parser(config: OgreRunConfiguration) -> RunResult:
         report = parser.parse(config.batch_entries, config.plugin_file)
         apply_report_to_result(run_result, report)
     except Exception as error:
-        run_result.last_error = f"{error}"
+        run_result.num_errors += 1
+        run_result.last_error = str(error) or type(error).__name__
     end = time.time()
 
     return finalize_run_result(run_result, end - start)

@@ -17,7 +17,6 @@ from .orc_mapping import (
     WINDOWS_SHORT_FILE_PATTERN,
     FileMapping,
     NestedArchive,
-    OriginalFileMappingResult,
     OriginalNameMapping,
     UnpackResult,
     build_original_lookup,
@@ -210,8 +209,7 @@ class _ArchiveEvidenceInventory:
                 reason = "io_error"
             elif not evidence_rows and any(parent in unreadable for parent in PurePosixPath(name).parents):
                 reason = "incomplete_provenance"
-            basename = target if container is not None else name
-            path = Path(content_root, *PurePosixPath(basename).parts)
+            path = Path(content_root, *PurePosixPath(target).parts)
             evidence = registry_evidence_for_member(
                 RegistryEvidence(
                     path, "orc", self.source, container, None, raw_member,
@@ -330,8 +328,7 @@ def unpack_dfir_orc(
             prefix=f"{prefix}-{source_hash}-", dir=Path(temp_folder).resolve(),
         )
     else:
-        archive_extract_folder = os.path.join(temp_folder, archive_name)
-        os.makedirs(archive_extract_folder, exist_ok=True)
+        archive_extract_folder = tempfile.mkdtemp(prefix=f"{archive_name}-", dir=temp_folder)
 
     # Extract nested archives (sub-archives) from the main archive
     try:
@@ -367,11 +364,11 @@ def unpack_dfir_orc(
     )
 
     # Build file mapping for original files in the archive
-    original_files = _build_file_mapping(
+    originals_by_archive, mapping_errors = _build_file_mapping(
         archive, sub_archives, inner_archive_password, archive_extract_folder,
         evidence_inventory=evidence_inventory, main_password=password,
     )
-    errors = errors + original_files.errors
+    errors.extend(mapping_errors)
 
     archive_file_mapping, original_file_mapping = partition_mappings(mapping)
 
@@ -384,7 +381,7 @@ def unpack_dfir_orc(
             archive,
             sub_archives,
             archive_file_mapping,
-            original_files.name_mapping,
+            originals_by_archive,
             password,
             inner_archive_password,
             archive_extract_folder,
@@ -403,8 +400,10 @@ def unpack_dfir_orc(
     try:
         # Match files against original file patterns
         original_mapping = _match_original_files(
-            original_files.name_mapping,
+            archive,
+            originals_by_archive,
             original_file_mapping,
+            password,
             inner_archive_password,
             archive_extract_folder,
         )
@@ -495,7 +494,7 @@ def _build_file_mapping(
     *,
     evidence_inventory: _ArchiveEvidenceInventory | None = None,
     main_password: str | None = None,
-) -> OriginalFileMappingResult:
+) -> tuple[dict[str, list[OriginalNameMapping]], list[str]]:
     """
     Read collection CSVs at any depth in each sub-archive.
     SampleName paths are relative to the directory containing GetThis.csv.
@@ -506,14 +505,11 @@ def _build_file_mapping(
         password: Optional password for archive decryption
         temp_folder: Temporary folder for extraction
 
-    Returns:
-        OriginalFileMappingResult containing:
-        - List of OriginalNameMapping entries
-        - List of error messages for failed archives
+    Returns the original names grouped by archive and any index read errors.
     """
-    mapping: List[OriginalNameMapping] = []
+    originals_by_archive: dict[str, list[OriginalNameMapping]] = defaultdict(list)
     errors = []
-    archives = [*sub_archives, main_archive] if evidence_inventory is not None else sub_archives
+    archives = [*sub_archives, main_archive]
     for archive in archives:
         is_main = archive == main_archive
         archive_password = main_password if is_main else password
@@ -550,8 +546,7 @@ def _build_file_mapping(
                             get_this_file, archive, normalized.parent.as_posix(),
                             index_member=file, registry_replay=evidence_inventory is not None,
                         )
-                        if not is_main:
-                            mapping.extend(loaded.name_mapping)
+                        originals_by_archive[archive].extend(loaded.name_mapping)
                         rows.extend(loaded.evidence_mapping)
                         if loaded.errors:
                             unreadable.add(normalized.parent)
@@ -569,143 +564,118 @@ def _build_file_mapping(
                 f"An error occured while searching for {FILE_NAME_MAPPING} in archive {main_archive}/{archive}. Error: {e}"
             )
 
-    return OriginalFileMappingResult(mapping, errors)
+    return originals_by_archive, errors
+
+
+def _matching_original(file: FileMapping, original: OriginalNameMapping) -> None:
+    file.original_file = original.original_name
+    file.original_creation_date = original.creation_date
+    file.original_modification_date = original.modification_date
+    file.vss = original.vss
+    file.volume_id = original.volume_id
+
+
+def _check_extracted_files(
+    candidates: list[FileMapping],
+    archive: str,
+    error: Exception | None = None,
+) -> None:
+    for candidate in candidates:
+        if candidate.error is not None:
+            continue
+        if error is not None:
+            candidate.error = (
+                f"Cannot extract '{candidate.archive_file}' from archive "
+                f"'{archive}': {error}"
+            )
+        elif not os.path.isfile(candidate.file) or os.path.islink(candidate.file):
+            candidate.error = (
+                f"Requested file '{candidate.archive_file}' was not extracted "
+                f"as a regular file from archive '{archive}'"
+            )
 
 
 def _match_original_files(
-    original_files: List[OriginalNameMapping],
+    main_archive: str,
+    originals_by_archive: dict[str, list[OriginalNameMapping]],
     original_file_mapping: List[Mapping],
+    password: Optional[str],
     inner_archive_password: Optional[str],
     archive_extract_folder: str,
 ) -> List[FileMapping]:
-    """
-    Match patterns in `original_file_mapping` against original file names.
+    patterns = [
+        (mapping, compile_mapping_pattern(mapping, "original_file_pattern"))
+        for mapping in original_file_mapping
+    ]
+    if not patterns:
+        return []
 
-    This function:
-    1. Filters out Windows short names (e.g., `SVA592~1.PF`) based on `skip_short_name` flags.
-    2. Matches original file names against pattern-matched mappings using case-insensitive
-       pattern matching.
-    3. Builds a list of `ValidMapping` objects for files that match.
-    4. Extracts matched files from archives using `py7zr` with the provided password.
-
-    Args:
-        original_files: List of `OriginalNameMapping` objects representing files
-            to be matched.
-        original_file_mapping: List of `Mapping` objects containing pattern rules
-            for matching.
-        inner_archive_password: Optional password for decrypting archives.
-        archive_extract_folder: Base directory for extracting matched files.
-
-    Returns:
-        List of `ValidMapping` objects containing extracted file paths and metadata.
-    """
-
-    file_mappings: List[FileMapping] = []
-    file_to_extract: Dict[str, FilesToExtract] = {}
-
-
-    for original_file in original_files:
-        nested_member = Path(original_file.archive).relative_to(
+    file_mappings: list[FileMapping] = []
+    for archive, originals in originals_by_archive.items():
+        is_main = archive == main_archive
+        archive_password = password if is_main else inner_archive_password
+        nested_member = None if is_main else Path(archive).relative_to(
             Path(archive_extract_folder) / INNER_TEMP_ARCHIVE
         ).as_posix()
-        for mapping in original_file_mapping:
-            if mapping.original_file_pattern:
-                # skip windows short name ex: \SVA592~1.PF short names are duplicates in the GetThis.csv file
+        extract_folder = (
+            os.path.join(archive_extract_folder, ".files") if is_main
+            else _inner_archive_extract_folder(archive, archive_extract_folder)
+        )
+        to_extract = FilesToExtract()
+        candidates: list[FileMapping] = []
+        for original in originals:
+            member = original.sample_name
+            for mapping, pattern in patterns:
                 if mapping.skip_short_name and WINDOWS_SHORT_FILE_PATTERN.match(
-                    original_file.original_name,
+                    original.original_name
                 ):
                     continue
-
-                pattern = compile_mapping_pattern(
-                    mapping, "original_file_pattern"
+                if not pattern.match(original.original_name):
+                    continue
+                file = FileMapping(
+                    file="",
+                    archive_name="" if is_main else archive,
+                    archive_file=member,
+                    original_file=original.original_name,
+                    original_creation_date=original.creation_date,
+                    original_modification_date=original.modification_date,
+                    mapping=mapping,
+                    vss=original.vss,
+                    error=None,
+                    relative_path=source_relative_parent(member, nested_member),
+                    volume_id=original.volume_id,
                 )
+                candidates.append(file)
+                try:
+                    _safe_archive_member_path(member, extract_folder)
+                    destination = rename_file(member) if need_rename(member) else member
+                    file.file = _safe_archive_member_path(destination, extract_folder)
+                except UnsafeArchivePathError as error:
+                    file.error = str(error)
+                    continue
+                to_extract.add(member, destination)
 
-                if pattern.match(
-                    original_file.original_name,
-                ):
-
-                    extraction_path = _inner_archive_extract_folder(
-                        original_file.archive, archive_extract_folder
-                    )
-                    try:
-                        extracted_file = _safe_archive_member_path(
-                            original_file.sample_name,
-                            extraction_path,
-                        )
-                    except UnsafeArchivePathError as e:
-                        file_mappings.append(
-                            FileMapping(
-                                "",
-                                original_file.archive,
-                                original_file.sample_name,
-                                original_file.original_name,
-                                original_file.creation_date,
-                                original_file.modification_date,
-                                mapping,
-                                original_file.vss,
-                                str(e),
-                                source_relative_parent(
-                                    original_file.sample_name, nested_member
-                                ),
-                            )
-                        )
-                        continue
-
-                    mapping = FileMapping(
-                        extracted_file,
-                        original_file.archive,
-                        original_file.sample_name,
-                        original_file.original_name,
-                        original_file.creation_date,
-                        original_file.modification_date,
-                        mapping,
-                        original_file.vss,
-                        None,
-                        source_relative_parent(
-                            original_file.sample_name, nested_member
-                        ),
-                        volume_id=original_file.volume_id,
-                    )
-
-                    to_extract = file_to_extract.get(original_file.archive, FilesToExtract())
-
-                    if need_rename(original_file.sample_name):
-                        # if file_name is too long, change its output name to its hex hash
-                        renamed_path = rename_file(original_file.sample_name)
-                        to_extract.add(original_file.sample_name, renamed_path)
-                        mapping.file = _safe_archive_member_path(
-                            renamed_path,
-                            extraction_path,
-                        )
-                    else:
-                        to_extract.add(original_file.sample_name,original_file.sample_name)
-
-                    file_to_extract[original_file.archive] = to_extract
-
-                    file_mappings.append(mapping)
-
-    for arch, to_extract in file_to_extract.items():
-        extract_folder = _inner_archive_extract_folder(arch, archive_extract_folder)
-
-        if to_extract.len() > 0:
+        if to_extract.len():
+            logger.info(
+                "Extracting %d files matching original names from archive '%s'",
+                to_extract.len(),
+                archive,
+            )
             try:
-                logger.info(
-                    f"Extracting {to_extract.len()} files that match an original file pattern, from archive:'{arch}'"
-                )
-                extract_7z_files(arch, to_extract, extract_folder, inner_archive_password )
-            except Exception as e:
-                logger.info(
-                    f"An error occured while extracting {to_extract.len()} files from archive:'{arch}', error: {e} "
-                )
+                extract_7z_files(archive, to_extract, extract_folder, archive_password)
+            except Exception as error:
+                _check_extracted_files(candidates, archive, error)
+            else:
+                _check_extracted_files(candidates, archive)
+        file_mappings.extend(candidates)
     return file_mappings
-
 
 
 def _match_archive_files(
     archive: str,
     sub_archives: List[str],
     archive_file_mapping: List[Mapping],
-    original_files: List[OriginalNameMapping],
+    originals_by_archive: dict[str, list[OriginalNameMapping]],
     password: Optional[str],
     inner_archive_password: Optional[str],
     archive_extract_folder: str,
@@ -716,25 +686,29 @@ def _match_archive_files(
     Processes:
         1. Extracts files from the main archive matching patterns in `archive_file_mapping`.
         2. Processes sub-archives, matching files against the same patterns.
-        3. Associates extracted files with original metadata from `original_files`.
-        4. Returns a list of `ValidMapping` objects for further processing.
+        3. Associates extracted files with their original file metadata.
+        4. Returns a list of `FileMapping` objects for further processing.
 
     Args:
         archive: Path to the main archive file.
         sub_archives: List of paths to sub-archive files.
         archive_file_mapping: List of mappings defining file patterns to match against archive contents.
-        original_files: List of original file metadata for mapping against extracted files.
+        originals_by_archive: Original file metadata grouped by archive.
         password: Password for the main archive.
         inner_archive_password: Password for sub-archives.
         archive_extract_folder: Directory to extract matched files to.
 
     Returns:
-        List[ValidMapping]: List of valid file extraction mappings, including
+        List[FileMapping]: List of file extraction mappings, including
             extracted paths, archive sources, and original file metadata.
     """
 
+    if not archive_file_mapping:
+        return []
+
     valid_mapping: List[FileMapping] = []
     main_extract_folder = os.path.join(archive_extract_folder, ".files")
+    root_lookup = build_original_lookup(originals_by_archive.get(archive, []))
 
     # Match pattern from main archive
     with py7zr.SevenZipFile(archive, password=password) as f:
@@ -787,6 +761,8 @@ def _match_archive_files(
                             None,
                             source_relative_parent(file),
                         )
+                        if original := root_lookup.get(file):
+                            _matching_original(file_mapping, original)
                         if len(sample_file_name) > MAX_FILE_NAME_BYTE_LENGTH:
                             file_mapping.error = f"File name is too long '{file}', length:{len(sample_file_name)}, maximum allowed:{MAX_FILE_NAME_BYTE_LENGTH}, , archive: '{archive}'"
                         else:
@@ -798,16 +774,14 @@ def _match_archive_files(
             logger.info(f"Extracting {len(to_extract)} files from archive:'{archive}' ")
             try:
                 f.extract(main_extract_folder, to_extract)
-            except Exception as e:
-                logger.info(
-                    f"An error occured while extracting files from archive:'{archive}', error: {e} "
-                )
+            except Exception as error:
+                _check_extracted_files(valid_mapping, archive, error)
+            else:
+                _check_extracted_files(valid_mapping, archive)
 
     # match pattern from sub archives
     for sub_archive in sub_archives:
-        file_dict = build_original_lookup(
-            [original for original in original_files if original.archive == sub_archive]
-        )
+        file_dict = build_original_lookup(originals_by_archive.get(sub_archive, []))
         try:
             _match_inner_archive_files(
                 archive,
@@ -840,18 +814,20 @@ def _match_inner_archive_files(
     extract_folder = _inner_archive_extract_folder(inner_archive, archive_extract_folder)
     os.makedirs(extract_folder, exist_ok=True)
 
+    candidates: list[FileMapping] = []
     to_extract = _process_inner_archive_file_names(
-        inner_archive,inner_archive_password,archive_file_mapping, file_dict,archive_extract_folder, valid_mapping
+        inner_archive,inner_archive_password,archive_file_mapping, file_dict,archive_extract_folder, candidates
     )
 
     if to_extract.len() > 0:
         try:
             logger.info(f"Extracting {to_extract.len()} files from archive:'{archive}' ")
             extract_7z_files(inner_archive, to_extract, extract_folder, inner_archive_password )
-        except Exception as e:
-            logger.info(
-                f"An error occured while extracting {to_extract.len()} files from archive:'{archive}', error: {e} "
-            )
+        except Exception as error:
+            _check_extracted_files(candidates, inner_archive, error)
+        else:
+            _check_extracted_files(candidates, inner_archive)
+    valid_mapping.extend(candidates)
 
 
 
@@ -922,15 +898,8 @@ def _process_inner_archive_file_names(
                             source_relative_parent(file, nested_member),
                         )
 
-                        original = file_dict.get(file)
-                        if original:
-                            file_mapping.original_file = original.original_name
-                            file_mapping.original_creation_date = original.creation_date
-                            file_mapping.original_modification_date = (
-                                original.modification_date
-                            )
-                            file_mapping.vss = original.vss
-                            file_mapping.volume_id = original.volume_id
+                        if original := file_dict.get(file):
+                            _matching_original(file_mapping, original)
 
                         if need_rename(file):
                             renamed_path = rename_file(file)

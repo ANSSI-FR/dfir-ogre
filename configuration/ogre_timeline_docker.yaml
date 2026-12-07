@@ -58,13 +58,6 @@ mapping:
     output:
       - timeline
 
-  # Chrome extension
-  - original_file_pattern: '.*\\extensions\\.*\\.*\\manifest.json$'
-    plugin_file: $plugin_folder/chrome_extension.xml
-    mapping_label: chrome_extension
-    output:
-      - timeline
-
   # Chrome browsing history
   - original_file_pattern: '.*\\(?:Default|Profile [0-9]+|Guest Profile|Opera[^\\]*)\\History$'
     plugin_file: $plugin_folder/chrome_history.xml
@@ -209,6 +202,20 @@ mapping:
   - original_file_pattern: '.*\\PcaGeneral[^\\]*\.txt$'
     plugin_file: $plugin_folder/pca_general_record.xml
     mapping_label: pca_general_record
+    output:
+      - timeline
+
+  # SetupAPI installation sections for all devices, including those also reported as USB storage evidence
+  - original_file_pattern: '(?:.*\\)?setupapi\.dev(?:\.[^\\]+)?\.log$'
+    plugin_file: $plugin_folder/setupapi_log.xml
+    mapping_label: setupapi_installation
+    output:
+      - timeline
+
+  # Historical GetThis samples retain the log name even when the index is empty
+  - archive_file_pattern: '(?:.*/)?(?:setupapi\.log|[0-9a-f]+_[0-9a-f]+_[0-9a-f]+_[0-9]+_setupapi\.log_\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}\.data)$'
+    plugin_file: $plugin_folder/setupapi_log.xml
+    mapping_label: setupapi_installation
     output:
       - timeline
 

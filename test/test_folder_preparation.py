@@ -109,7 +109,7 @@ class TestFolderPreparation(TempFolderTestCase):
         )
         result = prepare_folder_runs(config_path, str(root), "investigator-name")
 
-        entries = next(iter(result.runs.map.values())).batch_entries
+        entries = [entry for run in result.runs.map.values() for entry in run.batch_entries]
         self.assertEqual(len(entries), 2)
         self.assertEqual([entry.metadata.computer for entry in entries], ["investigator-name"] * 2)
         self.assertEqual([entry.metadata.folder for entry in entries], ["host.v2"] * 2)
