@@ -737,11 +737,10 @@ def _match_archive_files(
             if candidate.error:
                 continue
             member = candidate.archive_file
-            name_length = len(member.rsplit("/", 1)[-1])
-            if name_length > MAX_FILE_NAME_BYTE_LENGTH:
+            if need_rename(member):
                 candidate.error = (
-                    f"File name is too long '{member}', length:{name_length}, "
-                    f"maximum allowed:{MAX_FILE_NAME_BYTE_LENGTH}, , archive: '{archive}'"
+                    f"File name is too long '{member}' in archive '{archive}' "
+                    f"(limit {MAX_FILE_NAME_BYTE_LENGTH} UTF-8 bytes)"
                 )
             else:
                 to_extract.append(member)

@@ -67,17 +67,22 @@ class RunVariables:
     dir_tree: str | None
 
 
-def _set_original_metadata(metadata: Metadata, file_mapping: FileMapping) -> None:
+def _set_original_metadata(
+    metadata: Metadata, file_mapping: FileMapping, on_error: Callable[[str], None]
+) -> None:
     metadata.original_filename = file_mapping.original_file
     metadata.vss = file_mapping.vss
-    if file_mapping.original_creation_date:
-        metadata.creation_date = dateutil.parser.isoparse(
-            file_mapping.original_creation_date
-        ).astimezone(timezone.utc)
-    if file_mapping.original_modification_date:
-        metadata.modif_date = dateutil.parser.isoparse(
-            file_mapping.original_modification_date
-        ).astimezone(timezone.utc)
+    for column, attribute, raw in (
+        ("CreationDate", "creation_date", file_mapping.original_creation_date),
+        ("LastModificationDate", "modif_date", file_mapping.original_modification_date),
+    ):
+        if raw:
+            try:
+                date = dateutil.parser.isoparse(raw).astimezone(timezone.utc)
+            except (ValueError, OverflowError, OSError):
+                on_error(f"Invalid GetThis {column} {raw!r} for sample {file_mapping.archive_file!r}")
+            else:
+                setattr(metadata, attribute, date)
 
 
 class VariableResolver:
@@ -228,6 +233,7 @@ class BatchEntryBuilder:
         source_name: str | None = None,
         effective_path: str | None = None,
         source_timezone_prepared: bool = False,
+        on_error: Callable[[str], None] = logger.warning,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
         output = []
@@ -272,6 +278,7 @@ class BatchEntryBuilder:
             if self.metadata_factory is not None
             else self._build_metadata(archive, file_mapping)
         )
+        _set_original_metadata(metadata, file_mapping, on_error)
         entry = BatchEntry(
             os.path.abspath(effective_path or file_mapping.file), run_config, metadata
         )
@@ -306,7 +313,6 @@ class BatchEntryBuilder:
         metadata.orc_start_date = self.outcome.date
         metadata.orc_id = self.outcome.id
         metadata.archive_filename = file_mapping.archive_file
-        _set_original_metadata(metadata, file_mapping)
         return metadata
 
 
@@ -618,6 +624,7 @@ class MappingRunPlanner:
                 source_name=source_name,
                 effective_path=effective_path,
                 source_timezone_prepared=parser_definition.accepts_source_timezone,
+                on_error=errors.append,
             )
             if parser_definition.accepts_system_hive:
                 batch_entry.system_hive_prepared = True
@@ -957,7 +964,6 @@ def prepare_folder_runs(
         metadata = Metadata(effective_computer)
         metadata.folder = root.name
         metadata.archive_filename = file_mapping.archive_file
-        _set_original_metadata(metadata, file_mapping)
         return metadata
 
     runs = RunConfigGrouper()

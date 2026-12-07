@@ -410,6 +410,25 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
 
 
 class TestRelativePathProvenance(TempFolderTestCase):
+    def test_oversized_unicode_root_member_does_not_block_its_sibling(self):
+        root = Path(self.temp_folder)
+        main = root / "main.7z"
+        sample = root / "sample"
+        sample.write_bytes(b"event")
+        oversized = "é" * 128 + ".evtx"
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(sample, oversized)
+            archive.write(sample, "normal.evtx")
+        mapping = Mapping(r".*\.evtx$", None, "unused.xml", "events", True, False, 10, {}, [])
+
+        result = unpack_dfir_orc(str(main), None, None, [mapping], self.temp_folder)
+
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(f"File name is too long '{oversized}'", result.errors[0])
+        entry, = result.valid_mapping
+        self.assertEqual(entry.archive_file, "normal.evtx")
+        self.assertEqual(Path(entry.file).read_bytes(), b"event")
+
     def test_archive_pattern_keeps_root_and_nested_copies_with_their_own_metadata(self):
         work = Path(self.temp_folder)
         main, inner = work / "main.7z", work / "inner.7z"

@@ -13,10 +13,38 @@ from ogre.run_preparation import (
 )
 
 from .hardening_helpers import TempFolderTestCase
+from .test_getthis_mapping import write_getthis
 from .test_run_preparation import _configuration, _mapping, _outcome, _output
 
 
 class TestFolderPreparation(TempFolderTestCase):
+    def test_bad_getthis_dates_preserve_other_metadata_and_files(self):
+        from ogre.run_preparation import prepare_folder_runs
+
+        root = self._root()
+        (root / "logs/b.txt").write_text("another sample")
+        valid = "2026-01-02T03:04:05Z"
+        write_getthis(root / "GetThis.csv", [
+            ["logs/a.txt", r"C:\a.txt", "invalid-date", valid, ""],
+            ["logs/b.txt", r"C:\b.txt", valid, "2026-02-31", ""],
+        ])
+
+        result = prepare_folder_runs(self._write_config(root), str(root), None)
+
+        entries = next(iter(result.runs.map.values())).batch_entries
+        by_name = {entry.metadata.original_filename: entry.metadata for entry in entries}
+        expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        self.assertIsNone(by_name[r"C:\a.txt"].creation_date)
+        self.assertEqual(by_name[r"C:\a.txt"].modif_date, expected)
+        self.assertEqual(by_name[r"C:\b.txt"].creation_date, expected)
+        self.assertIsNone(by_name[r"C:\b.txt"].modif_date)
+        self.assertEqual(len(result.errors), 2)
+        for sample, column, value in (
+            ("logs/a.txt", "CreationDate", "invalid-date"),
+            ("logs/b.txt", "LastModificationDate", "2026-02-31"),
+        ):
+            self.assertTrue(any(all(s in e for s in (sample, column, value)) for e in result.errors))
+
     def _root(self) -> Path:
         root = (Path(self.temp_folder) / "host.v2").resolve()
         (root / "logs").mkdir(parents=True)
