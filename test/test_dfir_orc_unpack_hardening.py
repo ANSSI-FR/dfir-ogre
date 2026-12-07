@@ -410,6 +410,37 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
 
 
 class TestRelativePathProvenance(TempFolderTestCase):
+    def test_archive_pattern_keeps_root_and_nested_copies_with_their_own_metadata(self):
+        work = Path(self.temp_folder)
+        main, inner = work / "main.7z", work / "inner.7z"
+        member = "logs/sample.evtx"
+        header = "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\r\n"
+        for path in (inner, main):
+            sample = work / "sample.evtx"
+            sample.write_bytes(path.stem.encode())
+            index = work / "GetThis.csv"
+            index.write_text(header + f"{member},C:\\{path.stem}.evtx,,,\r\n")
+            with py7zr.SevenZipFile(path, "w") as archive:
+                archive.write(sample, member)
+                archive.write(index, index.name)
+                if path == main:
+                    archive.write(inner, "collection/inner.7z")
+
+        mapping = Mapping(r".*\.evtx$", None, "unused.xml", "events", True, False, 10, {}, [])
+        result = unpack_dfir_orc(str(main), None, None, [mapping], self.temp_folder)
+
+        self.assertEqual(result.errors, [])
+        self.assertCountEqual(
+            [
+                (entry.archive_file, entry.relative_path, entry.original_file, Path(entry.file).read_bytes())
+                for entry in result.valid_mapping
+            ],
+            [
+                (member, "logs", r"C:\main.evtx", b"main"),
+                (member, "collection/inner/logs", r"C:\inner.evtx", b"inner"),
+            ],
+        )
+
     def test_logical_parent_uses_member_and_nested_archive_paths(self):
         from ogre.orc_mapping import source_relative_parent
 
@@ -440,6 +471,7 @@ class TestRelativePathProvenance(TempFolderTestCase):
             archive7z.write(source_csv, "GetThis.csv")
         with py7zr.SevenZipFile(main_archive, "w") as archive7z:
             archive7z.write(inner_archive, "collection/inner.7z")
+            archive7z.write(source_member, member)
 
         mappings = [
             Mapping(r".*\.evtx$", None, "unused.xml", "archive", True, False, 10, {}, []),
@@ -447,7 +479,8 @@ class TestRelativePathProvenance(TempFolderTestCase):
         ]
         result = unpack_dfir_orc(main_archive, None, None, mappings, self.temp_folder)
 
-        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(f"File name is too long '{member}'", result.errors[0])
         self.assertEqual(len(result.valid_mapping), 2)
         self.assertEqual(
             {mapping.relative_path for mapping in result.valid_mapping},
