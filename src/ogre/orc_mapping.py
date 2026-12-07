@@ -6,6 +6,7 @@ from typing import Collection, Optional
 
 from .configuration import Mapping
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
+from .source_timezone_evidence import SourceTimezoneEvidenceIndex
 from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 
@@ -51,6 +52,7 @@ class UnpackResult:
     errors: list[str]
     registry_evidence: RegistryEvidenceIndex | None = None
     sqlite_wal_evidence: SQLiteWalEvidenceIndex | None = None
+    source_timezone_evidence: SourceTimezoneEvidenceIndex | None = None
 
 
 @dataclass

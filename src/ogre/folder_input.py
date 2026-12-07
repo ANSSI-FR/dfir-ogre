@@ -21,6 +21,7 @@ from .orc_mapping import (
     registry_evidence_for_member,
 )
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex
+from .source_timezone_evidence import SourceTimezoneEvidenceIndex
 from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 if TYPE_CHECKING:
@@ -217,6 +218,7 @@ def scan_folder(
     root: Path, mappings: Sequence[Mapping], exclusions: Sequence[Path], *,
     registry_replay: bool = False,
     sqlite_wal: bool = False,
+    source_timezone: bool = False,
 ) -> UnpackResult:
     """Snapshot regular files without following links, then apply mapping regexes."""
     patterns = [
@@ -232,7 +234,7 @@ def scan_folder(
     errors: list[str] = []
     files: list[Path] = []
     unreadable_indexes: set[PurePosixPath] = set()
-    inventory_enabled = registry_replay or sqlite_wal
+    inventory_enabled = registry_replay or sqlite_wal or source_timezone
 
     def excluded(path: Path) -> bool:
         return any(path == area or area in path.parents for area in exclusions)
@@ -268,6 +270,7 @@ def scan_folder(
     evidence_rows = defaultdict(list) if inventory_enabled else None
     registry_inventory = RegistryEvidenceIndex() if registry_replay else None
     sqlite_inventory = SQLiteWalEvidenceIndex() if sqlite_wal else None
+    timezone_inventory = SourceTimezoneEvidenceIndex() if source_timezone else None
     originals, ambiguous = _folder_originals(
         root, files, errors, evidence_rows, unreadable_indexes if inventory_enabled else None,
     )
@@ -298,6 +301,8 @@ def scan_folder(
                     registry_inventory.add(candidate)
                 if sqlite_inventory is not None:
                     sqlite_inventory.add(candidate)
+                if timezone_inventory is not None:
+                    timezone_inventory.add(candidate)
             primary = evidence[0]
         for mapping, pattern in patterns:
             candidates = (
@@ -338,4 +343,4 @@ def scan_folder(
                         registry_evidence=primary,
                     )
                 )
-    return UnpackResult(selected, errors, registry_inventory, sqlite_inventory)
+    return UnpackResult(selected, errors, registry_inventory, sqlite_inventory, timezone_inventory)

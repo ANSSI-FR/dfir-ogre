@@ -33,6 +33,7 @@ from .sevenzip_rename_factory import (
     need_rename,
     rename_file,
 )
+from .source_timezone_evidence import SourceTimezoneEvidenceIndex
 from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,7 @@ class _ArchiveEvidenceInventory:
     def __init__(
         self, source: str, source_signature: tuple[int, ...], extraction_root: str,
         nested_members: dict[str, str], *, registry_replay: bool, sqlite_wal: bool,
+        source_timezone: bool,
     ):
         self.source = source
         self.source_signature = source_signature
@@ -162,6 +164,8 @@ class _ArchiveEvidenceInventory:
         self.nested_members = nested_members
         self.registry_index = RegistryEvidenceIndex() if registry_replay else None
         self.sqlite_wal_index = SQLiteWalEvidenceIndex() if sqlite_wal else None
+        self.source_timezone_index = SourceTimezoneEvidenceIndex() if source_timezone else None
+        self.timezone_hives: list[RegistryEvidence] = []
         self.by_destination: dict[tuple[Path, str], RegistryEvidence] = {}
         self.signatures = {source: source_signature}
 
@@ -194,6 +198,7 @@ class _ArchiveEvidenceInventory:
         for row in rows:
             by_sample[row.sample_name].append(row)
         extract_logs = _companion_extractor(archive, password, archive_signature, log_root)
+        extract_hives = None
 
         for member, name, target in available:
             raw_member = member.filename
@@ -216,6 +221,19 @@ class _ArchiveEvidenceInventory:
             )
             self.by_destination.setdefault((path, name), evidence[0])
             for candidate in evidence:
+                if self.source_timezone_index is not None and self.source_timezone_index.match(candidate):
+                    if extract_hives is None:
+                        hive_root = Path(
+                            self.extraction_root, ".source-timezone",
+                            Path(content_root).relative_to(self.extraction_root),
+                        )
+                        extract_hives = _companion_extractor(
+                            archive, password, archive_signature, str(hive_root),
+                        )
+                    self.timezone_hives.append(replace(
+                        candidate, path=hive_root.joinpath(*PurePosixPath(target).parts),
+                        declared_size=member.uncompressed, extract=extract_hives,
+                    ))
                 registry_log = self.registry_index is not None and candidate.log_candidate
                 sqlite_log = self.sqlite_wal_index is not None and self.sqlite_wal_index.match(candidate)
                 if not (registry_log or sqlite_log):
@@ -239,12 +257,24 @@ class _ArchiveEvidenceInventory:
                 unchanged = False
             if not unchanged:
                 changed.add(self.nested_members.get(archive))
+        selected = {}
         for mapping in mappings:
             name = PurePosixPath(mapping.archive_file.replace("\\", "/")).as_posix()
             mapping.registry_evidence = self.by_destination.get((Path(mapping.file), name))
             evidence = mapping.registry_evidence
-            if evidence and (None in changed or evidence.container_member in changed):
-                mapping.registry_evidence = replace(evidence, provenance_error="input_changed")
+            if evidence is not None:
+                if None in changed or evidence.container_member in changed:
+                    mapping.registry_evidence = replace(evidence, provenance_error="input_changed")
+                elif self.source_timezone_index is not None and self.source_timezone_index.match(evidence):
+                    selected[evidence.identity] = evidence
+
+        if self.source_timezone_index is not None:
+            for hive in self.timezone_hives:
+                if None in changed or hive.container_member in changed:
+                    hive = replace(hive, provenance_error="input_changed")
+                elif (mapped := selected.get(hive.identity)) is not None and mapped.path.is_file():
+                    hive = replace(hive, path=mapped.path, extract=None)
+                self.source_timezone_index.add(hive)
 
 
 def unpack_dfir_orc(
@@ -256,6 +286,7 @@ def unpack_dfir_orc(
     *,
     registry_replay: bool = False,
     sqlite_wal: bool = False,
+    source_timezone: bool = False,
 ) -> UnpackResult:
     """
     Selectively extract files from a 7z archive based on mapping rules.
@@ -266,6 +297,7 @@ def unpack_dfir_orc(
         inner_archive_password (Optional[str]): Password for nested archives.
         mapping (Collection[Mapping]): Rules to select files for extraction.
         temp_folder (str): Directory to store extracted files.
+        source_timezone (bool): Inventory matching SYSTEM hives for timezone detection.
 
     Returns:
         UnpackResult: A result object containing:
@@ -289,11 +321,11 @@ def unpack_dfir_orc(
         return UnpackResult([], [f"'{archive}' is not a 7z file"])
 
     archive_name = Path(archive).stem
-    inventory_enabled = registry_replay or sqlite_wal
+    inventory_enabled = registry_replay or sqlite_wal or source_timezone
     if inventory_enabled:
         archive = str(Path(archive).resolve())
         source_hash = hashlib.sha256(os.fsencode(archive)).hexdigest()[:16]
-        prefix = "registry-orc" if registry_replay else "sqlite-orc"
+        prefix = "registry-orc" if registry_replay else "sqlite-orc" if sqlite_wal else "timezone-orc"
         archive_extract_folder = tempfile.mkdtemp(
             prefix=f"{prefix}-{source_hash}-", dir=Path(temp_folder).resolve(),
         )
@@ -329,7 +361,7 @@ def unpack_dfir_orc(
     evidence_inventory = (
         _ArchiveEvidenceInventory(
             archive, source_signature, archive_extract_folder, nested_members,
-            registry_replay=registry_replay, sqlite_wal=sqlite_wal,
+            registry_replay=registry_replay, sqlite_wal=sqlite_wal, source_timezone=source_timezone,
         )
         if source_signature is not None else None
     )
@@ -394,6 +426,7 @@ def unpack_dfir_orc(
     evidence_inventory.attach(valid_map)
     return UnpackResult(
         valid_map, errors, evidence_inventory.registry_index, evidence_inventory.sqlite_wal_index,
+        evidence_inventory.source_timezone_index,
     )
 
 def _extract_nested_archives(

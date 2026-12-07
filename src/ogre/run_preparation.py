@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import copy
 import importlib
 import logging
@@ -8,7 +10,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 import dateutil.parser
 import yaml
@@ -38,15 +40,20 @@ from .folder_input import (
 )
 from .logging import init_logger
 from .output_naming import OutputNameRegistry, expand_relative_path
+from .process_runner import read_source_timezone_with_timeout
 from .registry_replay import (
     PreparedRegistryHive,
     RegistryEvidence,
     RegistryEvidenceIndex,
     RegistryLogSelection,
+    _stable_file,
     prepare_registry_hive,
 )
 from .sqlite_wal import SQLiteWalPreparation
 from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
+
+if TYPE_CHECKING:
+    from .source_timezone_evidence import SourceTimezoneEvidenceIndex
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +235,7 @@ class BatchEntryBuilder:
         source_name: str | None = None,
         effective_path: str | None = None,
         sqlite_wal_managed: bool = False,
+        source_timezone_prepared: bool = False,
     ) -> BatchEntry:
         mapping = file_mapping.mapping
         output = []
@@ -262,6 +270,8 @@ class BatchEntryBuilder:
         )
         if sqlite_wal_managed:
             params["sqlite_wal_managed"] = "true"
+        if source_timezone_prepared:
+            params["source_timezone_prepared"] = "true"
         run_config = RunConfiguration(
             output,
             mapping.force_nake_case,
@@ -314,6 +324,7 @@ class PluginDefinition:
     batch: bool
     accepts_recovered_registry: bool = False
     accepts_sqlite_wal: bool = False
+    accepts_source_timezone: bool = False
 
     @property
     def module_name(self) -> str:
@@ -455,6 +466,54 @@ class MappingRunPlanner:
         self.load_parser = load_parser
         self.registry_replay = registry_replay
         self.sqlite_wal = sqlite_wal
+        self.source_timezones: dict[tuple[str, str, str | None, str], str | None] = {}
+
+    def needs_source_timezone(
+        self, source: str, *, source_name: str | None = None
+    ) -> bool:
+        if not any(parser.accepts_source_timezone for parser in self.parsers.values()):
+            return False
+        for mapping in self.configuration.mapping:
+            plugin_file = self.resolver.resolve_plugin_file(
+                mapping, source, source_name=source_name
+            )
+            try:
+                parser_name, _ = self.load_parser(plugin_file)
+            except Exception:
+                # The descriptor will be validated normally if it is selected.
+                continue
+            definition = self.parsers.get(parser_name)
+            if definition is not None and definition.accepts_source_timezone:
+                return True
+        return False
+
+    def _resolve_source_timezone(
+        self,
+        hive: RegistryEvidence,
+        registry_evidence: RegistryEvidenceIndex | None,
+        mapping_label: str,
+    ) -> None:
+        if hive.identity in self.source_timezones:
+            return
+        timezone_name = None
+        try:
+            if hive.extract is not None:
+                hive.extract([hive])
+            path = hive.path
+            if self.registry_replay is not None and registry_evidence is not None:
+                path = self.registry_replay.path_for(
+                    hive, lambda: registry_evidence.select(hive), mapping_label
+                )
+            with _stable_file(hive):
+                resolved = read_source_timezone_with_timeout(
+                    path, self.configuration.default_timeout
+                )
+            timezone_name = resolved
+        except (OSError, RuntimeError) as error:
+            logger.warning(
+                "Cannot resolve source timezone from %s: %s", hive.member_path, error
+            )
+        self.source_timezones[hive.identity] = timezone_name
 
     def add_source(
         self,
@@ -465,8 +524,10 @@ class MappingRunPlanner:
         source_name: str | None = None,
         registry_evidence: RegistryEvidenceIndex | None = None,
         sqlite_wal_evidence: SQLiteWalEvidenceIndex | None = None,
+        source_timezone_evidence: SourceTimezoneEvidenceIndex | None = None,
     ) -> list[str]:
         errors = []
+        timezone_inputs = []
         archive_outputs = {
             name: self.resolver.resolve_archive_output(
                 output, source, source_name=source_name
@@ -532,7 +593,14 @@ class MappingRunPlanner:
                 source_name=source_name,
                 effective_path=effective_path,
                 sqlite_wal_managed=sqlite_wal_managed,
+                source_timezone_prepared=parser_definition.accepts_source_timezone,
             )
+            if source_timezone_evidence is not None and file_mapping.registry_evidence is not None:
+                hive = source_timezone_evidence.select(file_mapping.registry_evidence)
+                if hive is not None:
+                    timezone_inputs.append((batch_entry, hive.identity))
+                    if parser_definition.accepts_source_timezone:
+                        self._resolve_source_timezone(hive, registry_evidence, mapping.mapping_label)
             runs.add(
                 batch_entry,
                 plugin_file,
@@ -544,6 +612,11 @@ class MappingRunPlanner:
             )
 
 
+        for entry, identity in timezone_inputs:
+            if timezone_name := self.source_timezones.get(identity):
+                metadata = entry.metadata
+                metadata.source_timezone = timezone_name
+                entry.metadata = metadata
         return errors
 
 
@@ -614,13 +687,18 @@ class ArchiveRunPlanner:
             unpack_options["sqlite_wal"] = True
         for archive in self.outcome.archives:
             last_archive = archive
+            source_options = unpack_options.copy()
+            if mapping_planner.needs_source_timezone(archive):
+                source_options["source_timezone"] = True
+                if self.registry_replay:
+                    source_options["registry_replay"] = True
             unpacked = self.unpack(
                 archive,
                 self.password,
                 self.configuration.inner_archive_password,
                 self.configuration.mapping,
                 self.configuration.temp_folder,
-                **unpack_options,
+                **source_options,
             )
             errors.extend(unpacked.errors)
             errors.extend(
@@ -630,6 +708,7 @@ class ArchiveRunPlanner:
                     grouper,
                     registry_evidence=unpacked.registry_evidence,
                     sqlite_wal_evidence=unpacked.sqlite_wal_evidence,
+                    source_timezone_evidence=unpacked.source_timezone_evidence,
                 )
             )
 
@@ -717,6 +796,7 @@ def load_plugins(plugin_prefixes: list[str]) -> dict[str, PluginDefinition]:
                 batch,
                 getattr(description, "accepts_recovered_registry", False) is True,
                 getattr(description, "accepts_sqlite_wal", False) is True,
+                getattr(description, "accepts_source_timezone", False) is True,
             )
 
     return parser_dict
@@ -798,7 +878,11 @@ def prepare_runs(
     try:
         plan = planner.plan()
     except BaseException:
-        if registry_replay or context.configuration.sqlite_wal:
+        if (
+            registry_replay
+            or context.configuration.sqlite_wal
+            or any(parser.accepts_source_timezone for parser in context.parsers.values())
+        ):
             shutil.rmtree(context.configuration.temp_folder, ignore_errors=True)
         raise
     return PrepareRunResult(
@@ -850,14 +934,6 @@ def prepare_folder_runs(
     build_inventory = registry_replay and any(
         parser.accepts_recovered_registry for parser in parsers.values()
     )
-    scanned = scan_folder(
-        root, configuration.mapping, exclusions, registry_replay=build_inventory,
-        **({"sqlite_wal": True} if wal_preparation is not None else {}),
-    )
-    errors = list(scanned.errors)
-    if not scanned.valid_mapping:
-        errors.append(f"No files matched mapping rules in folder '{root}'")
-
     def folder_metadata(_source: str, file_mapping: FileMapping) -> Metadata:
         metadata = Metadata(effective_computer)
         metadata.folder = root.name
@@ -887,6 +963,18 @@ def prepare_folder_runs(
         registry_replay=replay_preparation,
         sqlite_wal=wal_preparation,
     )
+    needs_timezone = mapping_planner.needs_source_timezone(str(root), source_name=root.name)
+    scan_options = {"sqlite_wal": True} if wal_preparation is not None else {}
+    if needs_timezone:
+        scan_options["source_timezone"] = True
+    scanned = scan_folder(
+        root, configuration.mapping, exclusions,
+        registry_replay=build_inventory or (registry_replay and needs_timezone),
+        **scan_options,
+    )
+    errors = list(scanned.errors)
+    if not scanned.valid_mapping:
+        errors.append(f"No files matched mapping rules in folder '{root}'")
     try:
         errors.extend(
             mapping_planner.add_source(
@@ -896,12 +984,13 @@ def prepare_folder_runs(
                 source_name=root.name,
                 registry_evidence=scanned.registry_evidence,
                 sqlite_wal_evidence=scanned.sqlite_wal_evidence,
+                source_timezone_evidence=scanned.source_timezone_evidence,
             )
         )
         builder.finalize_output_names()
         validate_concrete_folder_outputs(root, runs, exclusions)
     except BaseException:
-        if registry_replay or wal_preparation is not None:
+        if registry_replay or wal_preparation is not None or needs_timezone:
             shutil.rmtree(configuration.temp_folder, ignore_errors=True)
         raise
 

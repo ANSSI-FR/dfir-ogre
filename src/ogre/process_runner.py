@@ -1,8 +1,12 @@
+from __future__ import annotations
+
 import datetime
 import logging
 import multiprocessing
+from multiprocessing.connection import Connection
 from multiprocessing.managers import ListProxy, SyncManager
-from typing import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable
 
 from dfir_ogre_common import BatchEntry
 
@@ -14,7 +18,8 @@ from .parser_results import (
     RunResult,
     metadata_to_dict,
 )
-from .run_preparation import OgreRunConfiguration
+if TYPE_CHECKING:
+    from .run_preparation import OgreRunConfiguration
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +58,20 @@ def _run_with_timeout(
     result = manager.list()
     process = multiprocessing.Process(target=target, args=(*args, result))
     process.start()
+    try:
+        _wait_for_process(process, timeout, "parsing")
+    except TimeoutError:
+        if not process.is_alive():
+            process.close()
+        raise
+    if len(result) == 0:
+        raise Exception("The parsing process crashed and did not produce a report")
+    return result.pop()
+
+
+def _wait_for_process(
+    process: multiprocessing.Process, timeout: int, operation: str
+) -> None:
     process.join(timeout)
     if process.is_alive():
         process.terminate()
@@ -60,13 +79,45 @@ def _run_with_timeout(
         if process.is_alive():
             process.kill()
             process.join(1)
-        if not process.is_alive():
-            process.close()
-        raise Exception(f"parsing timed out, could not finish in {timeout} seconds")
-    if len(result) == 0:
-        raise Exception("The parsing process crashed and did not produce a report")
+        raise TimeoutError(
+            f"{operation} timed out, could not finish in {timeout} seconds"
+        )
 
-    return result.pop()
+
+def read_source_timezone_with_timeout(path: Path, timeout: int) -> str | None:
+    receive, send = multiprocessing.Pipe(duplex=False)
+    with receive, send:
+        process = multiprocessing.Process(
+            target=_read_source_timezone, args=(str(path), send)
+        )
+        process.start()
+        try:
+            send.close()
+            _wait_for_process(process, timeout, "SYSTEM timezone lookup")
+            try:
+                timezone_name, error = receive.recv()
+            except EOFError as exception:
+                raise RuntimeError(
+                    "The SYSTEM timezone process produced no result"
+                ) from exception
+            if error is not None:
+                raise RuntimeError(error)
+            return timezone_name
+        finally:
+            if not process.is_alive():
+                process.close()
+
+
+def _read_source_timezone(path: str, result: Connection) -> None:
+    with result:
+        try:
+            from dfir_ogre_plugin_windows.system_timezone import read_source_timezone
+
+            timezone_name = read_source_timezone(path)
+        except Exception as error:
+            result.send((None, str(error)[:2048]))
+        else:
+            result.send((timezone_name, None))
 
 
 def run_parser_command(

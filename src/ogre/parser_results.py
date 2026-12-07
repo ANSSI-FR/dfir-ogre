@@ -119,6 +119,9 @@ def metadata_to_dict(metadata: Metadata) -> dict[str, str | None]:
     if metadata.vss:
         meta_dict["vss"] = metadata.vss
 
+    if source_timezone := getattr(metadata, "source_timezone", None):
+        meta_dict["source_timezone"] = source_timezone
+
     if metadata.creation_date:
         meta_dict["creation_date"] = metadata.creation_date.isoformat()
 

@@ -15,7 +15,7 @@ from dfir_ogre_common import OutputConfiguration
 from ogre.configuration import Configuration, Mapping
 from ogre.dfir_orc_unpack import FileMapping, OrcOutcome, UnpackResult
 from ogre.parser_execution import run_batch_parser, run_parser
-from ogre.registry_replay import plugin_registry_evidence
+from ogre.registry_replay import RegistryEvidence, plugin_registry_evidence
 from ogre.reports import registry_replay_summary
 from ogre.run_preparation import (
     ArchiveRunPlanner,
@@ -472,6 +472,110 @@ class TestRunConfigGrouper(TestCase):
 
 
 class TestArchiveRunPlanner(TempFolderTestCase):
+    def test_timezone_is_cached_in_metadata_and_logs_keep_per_file_execution(self):
+        timezone_mapping = _mapping(
+            plugin_file="setupapi.xml", params={"source_timezone_override": "UTC"},
+        )
+        plain_mapping = _mapping(plugin_file="other.xml")
+        config = _configuration(
+            mapping=[plain_mapping, timezone_mapping],
+            registry_replay=False,
+            sqlite_wal=False,
+        )
+        outcome = _outcome()
+        resolver = VariableResolver(config, outcome)
+        source = outcome.archives[0]
+        hive = RegistryEvidence(
+            Path(self.temp_folder, "SYSTEM"), "orc", source, None, None, "SYSTEM"
+        )
+        hive.path.write_bytes(b"fixture")
+
+        def artifact(name, mapping):
+            path = Path(self.temp_folder, name)
+            evidence = RegistryEvidence(path, "orc", source, None, None, name)
+            return FileMapping(
+                str(path),
+                "",
+                name,
+                None,
+                None,
+                None,
+                mapping,
+                None,
+                None,
+                registry_evidence=evidence,
+            )
+
+        mappings = [
+            artifact("other.txt", plain_mapping),
+            artifact("first.log", timezone_mapping),
+            artifact("second.log", timezone_mapping),
+        ]
+        evidence_index = Mock()
+        evidence_index.select.return_value = hive
+        unpack = Mock(
+            return_value=UnpackResult(
+                mappings, [], source_timezone_evidence=evidence_index
+            )
+        )
+        planner = ArchiveRunPlanner(
+            config,
+            outcome,
+            None,
+            {
+                "SetupApi": PluginDefinition(
+                    "SetupApi",
+                    "test.setupapi",
+                    False,
+                    accepts_source_timezone=True,
+                ),
+                "Other": PluginDefinition("Other", "test.other", False),
+            },
+            resolver,
+            unpack=unpack,
+            load_parser=lambda path: (
+                "SetupApi" if path == "setupapi.xml" else "Other",
+                False,
+            ),
+        )
+        with patch(
+            "ogre.run_preparation.read_source_timezone_with_timeout",
+            return_value="Europe/Paris",
+        ) as read:
+            result = planner.plan()
+
+        self.assertTrue(unpack.call_args.kwargs["source_timezone"])
+        read.assert_called_once_with(hive.path, config.default_timeout)
+        self.assertEqual(result.errors, [])
+        self.assertFalse(result.runs.map["setupapi.xml"].batch)
+        self.assertEqual(
+            [
+                entry.metadata.source_timezone
+                for run in result.runs.map.values()
+                for entry in run.batch_entries
+            ],
+            ["Europe/Paris"] * 3,
+        )
+        for entry in result.runs.map["setupapi.xml"].batch_entries:
+            self.assertEqual(entry.run_config.params["source_timezone_override"], "UTC")
+            self.assertEqual(
+                entry.run_config.params["source_timezone_prepared"], "true"
+            )
+
+        with (
+            patch(
+                "ogre.run_preparation.read_source_timezone_with_timeout",
+                side_effect=TimeoutError,
+            ),
+            self.assertLogs("ogre.run_preparation", level="WARNING"),
+        ):
+            result = planner.plan()
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.runs.map["setupapi.xml"].batch_entries), 2)
+        self.assertIsNone(
+            result.runs.map["setupapi.xml"].batch_entries[0].metadata.source_timezone
+        )
+
     def test_planner_collects_unpack_errors_and_groups_valid_mappings(self):
         config = _configuration()
         outcome = _outcome(archives=["test/data/archive/SampleOrc.7z"])

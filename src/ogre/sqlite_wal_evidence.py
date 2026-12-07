@@ -1,11 +1,15 @@
 """Find SQLite WAL companions with matching collection provenance."""
 
 import os
-import re
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
+from .getthis_evidence import (
+    getthis_member_identifiers,
+    normalize_snapshot,
+    normalize_volume,
+)
 from .registry_replay import (
     RegistryEvidence,
     RegistryInputError,
@@ -15,19 +19,6 @@ from .registry_replay import (
 )
 
 _WAL_SUFFIX = "-wal"
-_GETTHIS_MEMBER = re.compile(
-    r"(?P<volume>[0-9a-f]+)_[0-9a-f]+_[0-9a-f]+_[0-9]+_.+_"
-    r"\{(?P<snapshot>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\}\.data"
-)
-
-
-def _snapshot(evidence: RegistryEvidence) -> str:
-    return (evidence.snapshot_id or "").strip("{}").casefold()
-
-
-def _volume(value: str | None) -> str:
-    hex_volume = (value or "").casefold().removeprefix("0x")
-    return hex_volume.lstrip("0") or ("0" if hex_volume else "")
 
 
 def _filename(evidence: RegistryEvidence) -> str:
@@ -49,19 +40,16 @@ def _check_provenance(evidence: RegistryEvidence) -> None:
             evidence.provenance_error,
             f"Cannot establish provenance of {evidence.member_path}",
         )
-    snapshot = _snapshot(evidence)
-    encoded = _GETTHIS_MEMBER.fullmatch(_member_name(evidence))
+    snapshot = normalize_snapshot(evidence.snapshot_id)
+    encoded = getthis_member_identifiers(_member_name(evidence))
     if evidence.indexed and not (
-        _windows_path(evidence) and _volume(evidence.volume_id) and snapshot
+        _windows_path(evidence) and normalize_volume(evidence.volume_id) and snapshot
     ):
         raise RegistryInputError(
             "incomplete_provenance",
             f"Incomplete SQLite GetThis provenance: {evidence.member_path}",
         )
-    if encoded and (
-        encoded["snapshot"] != snapshot
-        or _volume(encoded["volume"]) != _volume(evidence.volume_id)
-    ):
+    if encoded and encoded != (normalize_volume(evidence.volume_id), snapshot):
         raise RegistryInputError(
             "incomplete_provenance",
             f"SQLite volume or snapshot conflicts with GetThis member: {evidence.member_path}",
@@ -86,8 +74,8 @@ class SQLiteWalEvidenceIndex:
                 *capture,
                 name,
                 PureWindowsPath(evidence.original_path or "").parent,
-                _volume(evidence.volume_id),
-                _snapshot(evidence),
+                normalize_volume(evidence.volume_id),
+                normalize_snapshot(evidence.snapshot_id),
             )
         return (*capture, name, evidence.container_member, _physical_parent(evidence))
 
