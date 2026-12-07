@@ -349,8 +349,9 @@ mapping:
       - timeline
       - raw_data
 
-  # SetupAPI installation sections for all devices, including those also reported as USB storage evidence
+  # SetupAPI sections, including USB storage installations
   - original_file_pattern: '(?:.*\\)?setupapi\.dev(?:\.[^\\]+)?\.log$'
+    match_folder_path: true
     plugin_file: $plugin_folder/setupapi_log.xml
     mapping_label: setupapi_installation
     output:
@@ -568,19 +569,11 @@ mapping:
     output:
       - timeline
 
-  # Mass-storage devices recorded in SYSTEM
-  - original_file_pattern: '(?:.*\\)?SYSTEM$'
+  # SYSTEM devices, profile mount points and ReadyBoost registry observations
+  - original_file_pattern: '(?:.*\\)?(?:SYSTEM|SOFTWARE|NTUSER\.(?:DAT|MAN))$'
     match_folder_path: true
     plugin_file: $plugin_folder/registry/mass_storage_system.xml
     mapping_label: mass_storage
-    output:
-      - timeline
-
-  # Mass-storage observations from user profiles, ReadyBoost and SetupAPI
-  - original_file_pattern: '(?:.*\\)?(?:SYSTEM|SOFTWARE|NTUSER\.(?:DAT|MAN)|setupapi\.dev(?:\.[^\\]+)?\.log)$'
-    match_folder_path: true
-    plugin_file: $plugin_folder/registry/mass_storage_evidence.xml
-    mapping_label: mass_storage_evidence
     output:
       - timeline
       - raw_data

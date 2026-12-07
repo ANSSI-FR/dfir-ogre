@@ -18,12 +18,15 @@ def _mapping(label: str, pattern: str) -> Mapping:
 
 
 class TestFolderScan(TempFolderTestCase):
-    def test_collected_setupapi_routes_to_both_parsers(self):
+    def test_registry_hives_and_setupapi_logs_each_route_once(self):
         from ogre.folder_input import scan_folder
 
         root = Path(self.temp_folder)
         (root / "sample.data").write_text("indexed installation")
         (root / "setupapi.dev.log").write_text("loose installation")
+        hives = ("SYSTEM", "SOFTWARE", "NTUSER.MAN", "NTUSER.DAT")
+        for hive in hives:
+            (root / hive).touch()
         (root / "GetThis.csv").write_text(
             "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\n"
             "sample.data,C:\\Windows\\INF\\setupapi.dev.log,,,\n"
@@ -34,14 +37,14 @@ class TestFolderScan(TempFolderTestCase):
                 mappings = [
                     load_mapping(rule, 3600, True)
                     for rule in yaml.safe_load((profiles / profile).read_text())["mapping"]
-                    if rule["mapping_label"] in {"setupapi_installation", "mass_storage_evidence"}
+                    if rule["mapping_label"] in {"setupapi_installation", "mass_storage"}
                 ]
                 scan = scan_folder(root, mappings, [])
                 self.assertEqual(scan.errors, [])
                 self.assertCountEqual(
                     [(entry.archive_file, entry.mapping.mapping_label) for entry in scan.valid_mapping],
-                    [("sample.data", "setupapi_installation"), ("sample.data", "mass_storage_evidence"),
-                     ("setupapi.dev.log", "mass_storage_evidence")],
+                    [("sample.data", "setupapi_installation"), ("setupapi.dev.log", "setupapi_installation")]
+                    + [(hive, "mass_storage") for hive in hives],
                 )
 
     def test_root_and_nested_regexes_match_relative_paths_in_file_order(self):

@@ -15,7 +15,7 @@ from ogre.parser_results import FileStat, OutputStat, RunResult, metadata_to_dic
 
 class TestParserExecution(TestCase):
     def test_parser_exceptions_including_empty_messages_are_counted(self):
-        entry = SimpleNamespace(file="input", run_config=None, metadata=Metadata("host"))
+        entry = SimpleNamespace(file="input", run_config=None, metadata=Metadata("host"), system_hive=None)
         config = SimpleNamespace(module="ogre", mapping_label="mapping", parser="Fixture",
                                  plugin_file="fixture.xml", batch_entries=[entry])
         for fn, args in ((run_parser, (entry, config)), (run_batch_parser, (config,))):

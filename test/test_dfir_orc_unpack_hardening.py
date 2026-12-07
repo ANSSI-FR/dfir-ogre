@@ -182,7 +182,11 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
                     if rule["mapping_label"] == "setupapi_installation"
                 ]
                 result = unpack_dfir_orc(str(main), None, None, mappings, str(work / profile))
-                expected_outputs = ["timeline"] if "timeline" in profile else ["timeline", "raw_data"]
+                if "timeline" in profile:
+                    expected_outputs = ["setupapi_timeline"]
+                    self.assertTrue(document["output"]["setupapi_timeline"]["timeline_include_undated"])
+                else:
+                    expected_outputs = ["timeline", "raw_data"]
                 self.assertEqual(len(mappings), 2)
                 for mapping in mappings:
                     self.assertCountEqual(mapping.output, expected_outputs)

@@ -48,11 +48,18 @@ def run_parser(entry: BatchEntry, config: OgreRunConfiguration) -> RunResult:
 
     start = time.time()
     try:
+        companions = {}
+        if entry.system_hive:
+            companions = {
+                "system_hive": entry.system_hive,
+                "system_hive_source": entry.system_hive_source,
+            }
         report = parser.parse(
             entry.file,
             config.plugin_file,
             entry.run_config,
             entry.metadata,
+            **companions,
         )
         apply_report_to_result(run_result, report)
     except Exception as error:
