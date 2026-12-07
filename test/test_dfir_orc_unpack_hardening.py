@@ -410,7 +410,7 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
 
 
 class TestRelativePathProvenance(TempFolderTestCase):
-    def test_oversized_unicode_root_member_does_not_block_its_sibling(self):
+    def test_oversized_unicode_root_member_is_renamed_and_keeps_its_provenance(self):
         root = Path(self.temp_folder)
         main = root / "main.7z"
         sample = root / "sample"
@@ -418,16 +418,19 @@ class TestRelativePathProvenance(TempFolderTestCase):
         oversized = "é" * 128 + ".evtx"
         with py7zr.SevenZipFile(main, "w") as archive:
             archive.write(sample, oversized)
+            sample = root / "sibling"
+            sample.write_bytes(b"sibling")
             archive.write(sample, "normal.evtx")
         mapping = Mapping(r".*\.evtx$", None, "unused.xml", "events", True, False, 10, {}, [])
 
         result = unpack_dfir_orc(str(main), None, None, [mapping], self.temp_folder)
 
-        self.assertEqual(len(result.errors), 1)
-        self.assertIn(f"File name is too long '{oversized}'", result.errors[0])
-        entry, = result.valid_mapping
-        self.assertEqual(entry.archive_file, "normal.evtx")
-        self.assertEqual(Path(entry.file).read_bytes(), b"event")
+        self.assertEqual(result.errors, [])
+        paths = {entry.archive_file: Path(entry.file) for entry in result.valid_mapping}
+        self.assertEqual(paths[oversized].read_bytes(), b"event")
+        self.assertRegex(paths[oversized].name, r"^[0-9a-f]{64}$")
+        self.assertEqual(paths["normal.evtx"].name, "normal.evtx")
+        self.assertEqual(paths["normal.evtx"].read_bytes(), b"sibling")
 
     def test_archive_pattern_keeps_root_and_nested_copies_with_their_own_metadata(self):
         work = Path(self.temp_folder)
@@ -498,12 +501,11 @@ class TestRelativePathProvenance(TempFolderTestCase):
         ]
         result = unpack_dfir_orc(main_archive, None, None, mappings, self.temp_folder)
 
-        self.assertEqual(len(result.errors), 1)
-        self.assertIn(f"File name is too long '{member}'", result.errors[0])
-        self.assertEqual(len(result.valid_mapping), 2)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.valid_mapping), 3)
         self.assertEqual(
             {mapping.relative_path for mapping in result.valid_mapping},
-            {"collection/inner/logs"},
+            {"logs", "collection/inner/logs"},
         )
         self.assertEqual(
             {mapping.mapping.mapping_label for mapping in result.valid_mapping},

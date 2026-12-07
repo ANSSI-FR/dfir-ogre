@@ -416,7 +416,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "chdb", specifier = ">=4.0.2" },
-    { name = "dfir-ogre-common", git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=dc8efd87bd0a01a295b841097a2ca84f2dd38718" },
+    { name = "dfir-ogre-common", git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=af47be393643707c23c7623cc73a1c254bf5906a" },
     { name = "dfir-ogre-plugin-windows", git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git?rev=02db3ad8b377d51ef63275dbef74b75124a58274" },
     { name = "py7zr", specifier = ">=1.1.0" },
     { name = "pyyaml", specifier = ">=6.0.2" },
@@ -426,7 +426,7 @@ requires-dist = [
 [[package]]
 name = "dfir-ogre-common"
 version = "2.0.0b2"
-source = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=dc8efd87bd0a01a295b841097a2ca84f2dd38718#dc8efd87bd0a01a295b841097a2ca84f2dd38718" }
+source = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=af47be393643707c23c7623cc73a1c254bf5906a#af47be393643707c23c7623cc73a1c254bf5906a" }
 
 [[package]]
 name = "dfir-ogre-plugin-windows"

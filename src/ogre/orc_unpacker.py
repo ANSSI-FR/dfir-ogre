@@ -28,11 +28,7 @@ from .orc_mapping import (
     source_relative_parent,
 )
 from .registry_replay import RegistryEvidence, RegistryEvidenceIndex, RegistryInputError
-from .sevenzip_rename_factory import (
-    MAX_FILE_NAME_BYTE_LENGTH,
-    need_rename,
-    rename_file,
-)
+from .sevenzip_rename_factory import need_rename, rename_file
 from .source_timezone_evidence import SourceTimezoneEvidenceIndex
 from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
@@ -732,26 +728,26 @@ def _match_archive_files(
             build_original_lookup(originals_by_archive.get(archive, [])),
             root_folder,
         )
-        to_extract = []
+        ordinary = []
+        oversized = []
         for candidate in candidates:
             if candidate.error:
                 continue
-            member = candidate.archive_file
-            if need_rename(member):
-                candidate.error = (
-                    f"File name is too long '{member}' in archive '{archive}' "
-                    f"(limit {MAX_FILE_NAME_BYTE_LENGTH} UTF-8 bytes)"
-                )
+            if need_rename(candidate.archive_file):
+                oversized.append(candidate)
             else:
-                to_extract.append(member)
-        if to_extract:
-            logger.info("Extracting %d files from archive '%s'", len(to_extract), archive)
+                ordinary.append(candidate)
+        if ordinary:
+            logger.info("Extracting %d files from archive '%s'", len(ordinary), archive)
             try:
-                root.extract(root_folder, to_extract)
+                root.extract(root_folder, [match.archive_file for match in ordinary])
             except Exception as error:
-                _check_extracted_files(candidates, archive, error)
+                _check_extracted_files(ordinary, archive, error)
             else:
-                _check_extracted_files(candidates, archive)
+                _check_extracted_files(ordinary, archive)
+
+    if oversized:
+        _extract_mapped_members(archive, password, root_folder, oversized)
 
     for sub_archive in sub_archives:
         try:
@@ -785,6 +781,16 @@ def _match_inner_archive_files(
             nested.getnames(), patterns, originals, extract_folder, nested_member
         )
 
+    _extract_mapped_members(archive, password, extract_folder, candidates)
+    return candidates
+
+
+def _extract_mapped_members(
+    archive: str,
+    password: str | None,
+    extract_folder: str,
+    candidates: list[FileMapping],
+) -> None:
     to_extract = FilesToExtract()
     for candidate in candidates:
         if candidate.error:
@@ -793,7 +799,11 @@ def _match_inner_archive_files(
         destination = member
         if need_rename(member):
             destination = rename_file(member)
-            candidate.file = _safe_archive_member_path(destination, extract_folder)
+            try:
+                candidate.file = _safe_archive_member_path(destination, extract_folder)
+            except UnsafeArchivePathError as error:
+                candidate.error = str(error)
+                continue
         to_extract.add(member, destination)
 
     if to_extract.len():
@@ -804,4 +814,3 @@ def _match_inner_archive_files(
             _check_extracted_files(candidates, archive, error)
         else:
             _check_extracted_files(candidates, archive)
-    return candidates
