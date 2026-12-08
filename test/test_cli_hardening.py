@@ -2,12 +2,11 @@ import importlib.metadata
 import json
 import os
 import sys
-from multiprocessing.managers import SyncManager
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from dfir_ogre_common import BatchEntry
+from dfir_ogre_common import BatchEntry, Metadata, RunConfiguration
 
 from ogre import archive_runner, cli, plugin_runner, process_runner
 from ogre.plugin_runner import parse_params
@@ -37,6 +36,10 @@ def make_run_result(
         {"computer": "host1"},
         [],
     )
+
+
+def crash_worker(*args):
+    os._exit(3)
 
 
 class TestCliHardening(TempFolderTestCase):
@@ -295,78 +298,30 @@ class TestCliHardening(TempFolderTestCase):
         self.assertEqual(encoded["summary"][0]["rows"], 4)
         self.assertEqual(encoded["run_results"][0]["metadata"]["computer"], "host1")
 
-    def test_run_parser_with_timeout_returns_child_result(self):
-        expected = make_run_result(rows=1, time_s=0.5)
-
-        class FakeManager:
-            def list(self):
-                return []
-
-        class FinishedProcess:
-            def __init__(self, target, args):
-                self.args = args
-
-            def start(self):
-                self.args[2].append(expected)
-
-            def join(self, timeout=None):
-                return None
-
-            def is_alive(self):
-                return False
-
-        config = OgreRunConfiguration([], "plugin.xml", "mapping", "module", "Parser", False, 5)
-        batch_entry = cast(
-            BatchEntry,
-            SimpleNamespace(file="input.txt", metadata=SimpleNamespace()),
+    def test_parser_worker_returns_result_larger_than_a_pipe_buffer(self):
+        metadata = Metadata("host")
+        metadata.original_filename = "x" * (1 << 20)
+        entry = BatchEntry("missing-input.txt", RunConfiguration([]), metadata)
+        config = OgreRunConfiguration(
+            [entry], "test/plugin_config/sample_text.xml", "mapping",
+            "test.sample_plugin", "SampleText", False, 5,
         )
-        manager = cast(SyncManager, FakeManager())
 
-        with mock.patch("ogre.process_runner.multiprocessing.Process", FinishedProcess):
-            result = process_runner.run_parser_with_timeout(batch_entry, config, manager)
+        result = process_runner.run_parser_with_timeout(entry, config)
 
-        self.assertIs(result, expected)
+        self.assertEqual(result.metadata["original_filename"], metadata.original_filename)
+        self.assertEqual(result.num_errors, 1)
+        self.assertIn("missing-input.txt", result.last_error)
 
     def test_run_parser_with_timeout_raises_when_child_produces_no_result(self):
-        class FakeManager:
-            def list(self):
-                return []
-
-        class FinishedWithoutResult:
-            def __init__(self, target, args):
-                return None
-
-            def start(self):
-                return None
-
-            def join(self, timeout=None):
-                return None
-
-            def is_alive(self):
-                return False
-
         config = OgreRunConfiguration([], "plugin.xml", "mapping", "module", "Parser", False, 5)
-        batch_entry = cast(
-            BatchEntry,
-            SimpleNamespace(file="input.txt", metadata=SimpleNamespace()),
-        )
-        manager = cast(SyncManager, FakeManager())
-
-        with mock.patch("ogre.process_runner.multiprocessing.Process", FinishedWithoutResult):
-            with self.assertRaises(Exception) as context:
-                process_runner.run_parser_with_timeout(batch_entry, config, manager)
-
-        self.assertEqual(
-            str(context.exception),
-            "The parsing process crashed and did not produce a report",
-        )
+        entry = cast(BatchEntry, SimpleNamespace(file="input.txt"))
+        with mock.patch("ogre.process_runner._run_parser_child", crash_worker):
+            with self.assertRaisesRegex(RuntimeError, "crashed and did not produce a report"):
+                process_runner.run_parser_with_timeout(entry, config)
 
     def test_run_parser_with_timeout_terminates_hanging_process(self):
         instances = []
-
-        class FakeManager:
-            def list(self):
-                return []
 
         class HangingProcess:
             def __init__(self, target, args):
@@ -404,11 +359,10 @@ class TestCliHardening(TempFolderTestCase):
             BatchEntry,
             SimpleNamespace(file="input.txt", metadata=SimpleNamespace()),
         )
-        manager = cast(SyncManager, FakeManager())
 
         with mock.patch("ogre.process_runner.multiprocessing.Process", HangingProcess):
             with self.assertRaises(Exception) as context:
-                process_runner.run_parser_with_timeout(batch_entry, config, manager)
+                process_runner.run_parser_with_timeout(batch_entry, config)
 
         self.assertIn("parsing timed out", str(context.exception))
         self.assertEqual(instances[0].join_calls, [config.timeout, 1, 1])
@@ -502,20 +456,16 @@ class TestCliHardening(TempFolderTestCase):
         ):
             with mock.patch("ogre.archive_runner.prepare_runs", return_value=prepared):
                 with mock.patch(
-                    "ogre.archive_runner.multiprocessing.Manager",
-                    return_value=object(),
-                ):
-                    with mock.patch(
-                        "ogre.archive_runner.run_parser_with_timeout",
-                        return_value=make_run_result(rows=6, time_s=1.0),
-                    ) as runner:
-                        report = archive_runner.parse_archive(
-                            "config.yaml",
-                            "archive.7z",
-                            {"case": "case1"},
-                            None,
-                            "dfir-ogre orc",
-                        )
+                    "ogre.archive_runner.run_parser_with_timeout",
+                    return_value=make_run_result(rows=6, time_s=1.0),
+                ) as runner:
+                    report = archive_runner.parse_archive(
+                        "config.yaml",
+                        "archive.7z",
+                        {"case": "case1"},
+                        None,
+                        "dfir-ogre orc",
+                    )
 
         runner.assert_called_once()
         self.assertEqual(report.ogre_version, "2.1.0")
@@ -531,53 +481,14 @@ class TestCliHardening(TempFolderTestCase):
         self.assertEqual(report_json["computer"], "host1")
         self.assertEqual(report_json["summary"][0]["rows"], 6)
 
-    def test_run_batch_parser_with_timeout_terminates_hanging_process(self):
-        instances = []
+    def test_batch_worker_returns_parser_failure(self):
+        config = OgreRunConfiguration(
+            [], "plugin.xml", "batch mapping", "test.sample_plugin", "UnknownParser", True, 5
+        )
 
-        class FakeManager:
-            def list(self):
-                return []
+        result = process_runner.run_batch_parser_with_timeout(config)
 
-        class HangingProcess:
-            def __init__(self, target, args):
-                self.alive = True
-                self.closed = False
-                self.terminated = False
-                self.killed = False
-                self.join_calls = []
-                instances.append(self)
-
-            def start(self):
-                return None
-
-            def join(self, timeout=None):
-                self.join_calls.append(timeout)
-                return None
-
-            def is_alive(self):
-                return self.alive
-
-            def close(self):
-                if self.alive:
-                    raise ValueError("Cannot close a process while it is still running")
-                self.closed = True
-
-            def terminate(self):
-                self.terminated = True
-
-            def kill(self):
-                self.killed = True
-                self.alive = False
-
-        config = OgreRunConfiguration([], "plugin.xml", "mapping", "module", "Parser", True, 5)
-        manager = cast(SyncManager, FakeManager())
-
-        with mock.patch("ogre.process_runner.multiprocessing.Process", HangingProcess):
-            with self.assertRaises(Exception) as context:
-                process_runner.run_batch_parser_with_timeout(config, manager)
-
-        self.assertIn("parsing timed out", str(context.exception))
-        self.assertEqual(instances[0].join_calls, [config.timeout, 1, 1])
-        self.assertTrue(instances[0].closed)
-        self.assertTrue(instances[0].terminated)
-        self.assertTrue(instances[0].killed)
+        self.assertEqual(result.mapping_label, "batch mapping")
+        self.assertEqual(result.num_errors, 1)
+        self.assertIn("parser UnknownParser not found", result.last_error)
+        self.assertEqual(result.metadata, {})

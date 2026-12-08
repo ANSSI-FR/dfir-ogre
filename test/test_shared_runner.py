@@ -24,13 +24,13 @@ class TestSharedRunner(TempFolderTestCase):
             tmp_folder=str(Path(self.temp_folder) / "tmp" / "uuid"),
         )
 
-    def test_zero_runs_builds_error_report_without_starting_manager(self):
+    def test_zero_runs_builds_error_report_without_starting_worker(self):
         from ogre.archive_runner import execute_prepared_runs
 
         prepared = self._prepared(errors=["No files matched"])
         with mock.patch(
-            "ogre.archive_runner.multiprocessing.Manager",
-            side_effect=AssertionError("unused manager started"),
+            "ogre.process_runner.multiprocessing.Process",
+            side_effect=AssertionError("unused worker started"),
         ):
             report = execute_prepared_runs(prepared, "dfir-ogre folder", "2025-09-04T22:11:44+00:00")
 
@@ -64,11 +64,10 @@ class TestSharedRunner(TempFolderTestCase):
         result.time_s = 1.5
         result.last_error = "bad row"
         result.num_errors = 1
-        with mock.patch("ogre.archive_runner.multiprocessing.Manager", return_value=object()):
-            with mock.patch("ogre.archive_runner.run_parser_with_timeout", return_value=result):
-                report = execute_prepared_runs(
-                    prepared, "dfir-ogre orc", "2025-09-04T22:11:44+00:00"
-                )
+        with mock.patch("ogre.archive_runner.run_parser_with_timeout", return_value=result):
+            report = execute_prepared_runs(
+                prepared, "dfir-ogre orc", "2025-09-04T22:11:44+00:00"
+            )
 
         self.assertEqual(report.extract_errors, ["scan warning"])
         self.assertEqual(len(report.run_results), 1)
@@ -191,8 +190,8 @@ class TestSharedRunner(TempFolderTestCase):
         prepared.archive = "main.7z"
         with mock.patch("ogre.archive_runner.prepare_runs", return_value=prepared):
             with mock.patch(
-                "ogre.archive_runner.multiprocessing.Manager",
-                side_effect=AssertionError("unused manager started"),
+                "ogre.process_runner.multiprocessing.Process",
+                side_effect=AssertionError("unused worker started"),
             ):
                 report = archive_runner.parse_archive(
                     "config.yaml", "main.7z", {}, None, "dfir-ogre orc"

@@ -3,10 +3,11 @@ from __future__ import annotations
 import datetime
 import logging
 import multiprocessing
+import pickle
+import tempfile
 from multiprocessing.connection import Connection
-from multiprocessing.managers import ListProxy, SyncManager
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from dfir_ogre_common import BatchEntry
 
@@ -27,61 +28,51 @@ logger = logging.getLogger(__name__)
 def run_parser_with_timeout(
     batch_entry: BatchEntry,
     config: OgreRunConfiguration,
-    manager: SyncManager,
 ) -> RunResult:
-    return _run_with_timeout(
-        run_parser_command,
-        (batch_entry, config),
-        config.timeout,
-        manager,
-    )
+    return _run_with_timeout(config, batch_entry)
 
 
-def run_batch_parser_with_timeout(
-    config: OgreRunConfiguration,
-    manager: SyncManager,
-) -> RunResult:
-    return _run_with_timeout(
-        run_batch_parser_command,
-        (config,),
-        config.timeout,
-        manager,
-    )
+def run_batch_parser_with_timeout(config: OgreRunConfiguration) -> RunResult:
+    return _run_with_timeout(config, None)
 
 
 def _run_with_timeout(
-    target: Callable[..., None],
-    args: tuple,
-    timeout: int,
-    manager: SyncManager,
+    config: OgreRunConfiguration, entry: BatchEntry | None
 ) -> RunResult:
-    result = manager.list()
-    process = multiprocessing.Process(target=target, args=(*args, result))
-    process.start()
-    try:
-        _wait_for_process(process, timeout, "parsing")
-    except TimeoutError:
-        if not process.is_alive():
-            process.close()
-        raise
-    if len(result) == 0:
-        raise Exception("The parsing process crashed and did not produce a report")
-    return result.pop()
+    # A report can exceed a pipe buffer. A private file lets the parent wait
+    # for the worker's exit under one timeout, regardless of report size.
+    with tempfile.TemporaryDirectory(prefix="ogre-report-") as directory:
+        report = Path(directory) / "result"
+        process = multiprocessing.Process(target=_run_parser_child, args=(config, entry, report))
+        process.start()
+        try:
+            _wait_for_process(process, config.timeout, "parsing")
+            if process.exitcode != 0 or not report.is_file():
+                raise RuntimeError("The parsing process crashed and did not produce a report")
+            with report.open("rb") as source:
+                return pickle.load(source)
+        finally:
+            if not process.is_alive():
+                process.close()
 
 
 def _wait_for_process(
     process: multiprocessing.Process, timeout: int, operation: str
 ) -> None:
-    process.join(timeout)
-    if process.is_alive():
-        process.terminate()
-        process.join(1)
+    try:
+        process.join(timeout)
         if process.is_alive():
-            process.kill()
+            raise TimeoutError(
+                f"{operation} timed out, could not finish in {timeout} seconds"
+            )
+    except BaseException:
+        if process.is_alive():
+            process.terminate()
             process.join(1)
-        raise TimeoutError(
-            f"{operation} timed out, could not finish in {timeout} seconds"
-        )
+            if process.is_alive():
+                process.kill()
+                process.join(1)
+        raise
 
 
 def read_source_timezone_with_timeout(path: Path, timeout: int) -> str | None:
@@ -120,55 +111,27 @@ def _read_source_timezone(path: str, result: Connection) -> None:
             result.send((timezone_name, None))
 
 
-def run_parser_command(
-    batch_entry: BatchEntry,
-    config: OgreRunConfiguration,
-    result: ListProxy,
-):
+def _run_parser_child(
+    config: OgreRunConfiguration, entry: BatchEntry | None, report: Path
+) -> None:
     start_date = datetime.datetime.now(datetime.timezone.utc).isoformat()
     try:
-        result.append(run_parser(batch_entry, config))
+        result = run_batch_parser(config) if entry is None else run_parser(entry, config)
     except Exception as error:
         message = f"A critical error occurred while parsing file '{config.batch_entries}' with parser: '{config.parser}' from module: '{config.module}' error: {error}"
         logger.error(message)
-
-        result.append(
-            RunResult(
-                config.mapping_label,
-                1,
-                message,
-                0,
-                0,
-                0,
-                config.parser,
-                config.module,
-                start_date,
-                metadata_to_dict(batch_entry.metadata),
-                [],
-            )
+        result = RunResult(
+            config.mapping_label,
+            1,
+            message,
+            0,
+            0,
+            0,
+            config.parser,
+            config.module,
+            start_date,
+            metadata_to_dict(entry.metadata) if entry is not None else {},
+            [],
         )
-
-
-def run_batch_parser_command(config: OgreRunConfiguration, result: ListProxy):
-    start_date = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    try:
-        result.append(run_batch_parser(config))
-    except Exception as error:
-        message = f"A critical error occurred while parsing file '{config.batch_entries}' with parser: '{config.parser}' from module: '{config.module}' error: {error}"
-        logger.error(message)
-
-        result.append(
-            RunResult(
-                config.mapping_label,
-                1,
-                message,
-                0,
-                0,
-                0,
-                config.parser,
-                config.module,
-                start_date,
-                {},
-                [],
-            )
-        )
+    with report.open("wb") as target:
+        pickle.dump(result, target, protocol=pickle.HIGHEST_PROTOCOL)

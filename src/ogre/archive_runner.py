@@ -1,7 +1,6 @@
 import datetime
 import json
 import logging
-import multiprocessing
 import os
 import shutil
 import sys
@@ -90,15 +89,11 @@ def execute_prepared_runs(
         logger.error(f"{errors}")
         report_builder.add_extract_error(errors)
 
-    if not prepared_runs.runs.map:
-        return report_builder.get_report()
-
-    manager = multiprocessing.Manager()
     for run_configuration in prepared_runs.runs.map.values():
         if run_configuration.batch:
             try:
                 logger.info(f"Running a batch of {len(run_configuration.batch_entries)} files with parser '{run_configuration.parser}', for mapping label '{run_configuration.mapping_label}' ")
-                result = run_batch_parser_with_timeout(run_configuration, manager)
+                result = run_batch_parser_with_timeout(run_configuration)
                 report_builder.add_result(result, f"A batch of {len(run_configuration.batch_entries)} files")
             except Exception as error:
                 message = f"An error occurred while parsing a batch of {len(run_configuration.batch_entries)} with parser: '{run_configuration.parser}'  for mapping label '{run_configuration.mapping_label}' error: {error}"
@@ -108,7 +103,7 @@ def execute_prepared_runs(
             for batch_entry in run_configuration.batch_entries:
                 try:
                     logger.info(f"Running '{run_configuration.parser}', on file '{batch_entry.file}' ")
-                    result = run_parser_with_timeout(batch_entry, run_configuration, manager)
+                    result = run_parser_with_timeout(batch_entry, run_configuration)
                     report_builder.add_result(result, batch_entry.file)
                 except Exception as error:
                     message = f"An error occurred while parsing file '{batch_entry.file}' with parser: '{run_configuration.parser}' from module: '{run_configuration.module}' error: {error}"
