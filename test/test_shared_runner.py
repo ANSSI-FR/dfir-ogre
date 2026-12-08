@@ -6,7 +6,6 @@ from unittest import mock
 
 from ogre import archive_runner, cli
 from ogre.parser_results import create_run_result
-from ogre.reports import DataclassJSONEncoder
 from ogre.run_preparation import OgreRunConfiguration, PrepareRunResult, RunConfigGrouper
 
 from .hardening_helpers import TempFolderTestCase
@@ -77,26 +76,6 @@ class TestSharedRunner(TempFolderTestCase):
         self.assertEqual(report.summary[0].runs, 1)
         self.assertEqual(len(report.parsing_errors), 1)
         self.assertIn("bad row", report.parsing_errors[0])
-
-    def test_replay_report_totals_are_available_without_workers(self):
-        prepared = self._prepared()
-        prepared.registry_replay = [
-            {"preparation_ms": 25.0, "engine_ms": 10.0, "mappings": ["a", "b"]},
-            {"preparation_ms": 7.0, "engine_ms": 0.0, "mappings": ["a"]},
-        ]
-
-        report = archive_runner.execute_prepared_runs(prepared, "ogre orc", "start")
-        data = json.loads(json.dumps(report, cls=DataclassJSONEncoder))
-
-        self.assertEqual(data["registry_replay"], prepared.registry_replay)
-        self.assertEqual(
-            data["registry_replay_summary"],
-            {
-                "hives_evaluated": 2,
-                "total_preparation_ms": 32.0,
-                "total_engine_ms": 10.0,
-            },
-        )
 
     def test_report_writer_removes_only_generated_temp_child(self):
         from ogre.archive_runner import write_report_and_cleanup

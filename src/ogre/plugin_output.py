@@ -53,7 +53,6 @@ def _render_name(template: str, variables: dict[str, str]) -> str:
 class PluginOutputPlan:
     output: OutputConfiguration
     files: tuple[Path, ...]
-    registry_replay_file: Path | None = None
     sqlite_wal_file: Path | None = None
 
     def as_dict(self, parser: str, input_file: str) -> dict:
@@ -77,7 +76,7 @@ class PluginOutputPlan:
 
 
 def plan_plugin_output(
-    args, root, parser: str, *, registry_replay: bool = False, sqlite_wal: bool = False
+    args, root, parser: str, *, sqlite_wal: bool = False
 ) -> PluginOutputPlan:
     if not Path(args.filename).is_file():
         raise ValueError(f"Input file does not exist or is not a file: {args.filename}")
@@ -133,10 +132,6 @@ def plan_plugin_output(
             files.extend(
                 folder / f"{base_name}.{name}.tl.{extension}" for name in data_types
             )
-    registry_replay_file = None
-    if registry_replay:
-        registry_replay_file = folder / f"{base_name}.registry-replay.json"
-        files.append(registry_replay_file)
     sqlite_wal_file = None
     if sqlite_wal:
         sqlite_wal_file = folder / f"{base_name}.sqlite-wal.json"
@@ -149,4 +144,4 @@ def plan_plugin_output(
     for path in files:
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"Output already exists: {path}")
-    return PluginOutputPlan(output, tuple(files), registry_replay_file, sqlite_wal_file)
+    return PluginOutputPlan(output, tuple(files), sqlite_wal_file)

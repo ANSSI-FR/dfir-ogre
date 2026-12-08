@@ -113,7 +113,7 @@ class TestFolderRunner(TempFolderTestCase):
         self.assertEqual((sibling / "marker").read_text(), "keep")
         self.assertFalse((root.parent / "tmp" / report["run_id"]).exists())
 
-    def test_default_replay_reports_zero_hives_for_non_registry_parser(self):
+    def test_default_replay_omits_diagnostics_from_folder_report(self):
         root = self._root()
         config = self._config(root)
 
@@ -121,15 +121,8 @@ class TestFolderRunner(TempFolderTestCase):
             cli.main()
 
         _, report = self._report(root)
-        self.assertEqual(report["registry_replay"], [])
-        self.assertEqual(
-            report["registry_replay_summary"],
-            {
-                "hives_evaluated": 0,
-                "total_preparation_ms": 0.0,
-                "total_engine_ms": 0.0,
-            },
-        )
+        self.assertNotIn("registry_replay", report)
+        self.assertNotIn("registry_replay_summary", report)
 
     def test_global_configuration_can_disable_registry_replay(self):
         root = self._root()

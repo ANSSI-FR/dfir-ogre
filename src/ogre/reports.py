@@ -44,28 +44,15 @@ class ArchiveReport:
     parsing_errors: list[str]
     summary: list[ParserResult]
     run_results: list[RunResult]
-    registry_replay: list[dict[str, Any]] | None = None
-    registry_replay_summary: dict[str, int | float] | None = None
     sqlite_wal: list[dict[str, Any]] | None = None
     sqlite_wal_summary: dict[str, int | float] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        if self.registry_replay is None:
-            del data["registry_replay"]
-            del data["registry_replay_summary"]
         if self.sqlite_wal is None:
             del data["sqlite_wal"]
             del data["sqlite_wal_summary"]
         return data
-
-
-def registry_replay_summary(entries: list[dict[str, Any]]) -> dict[str, int | float]:
-    return {
-        "hives_evaluated": len(entries),
-        "total_preparation_ms": fsum(entry["preparation_ms"] for entry in entries),
-        "total_engine_ms": fsum(entry["engine_ms"] for entry in entries),
-    }
 
 
 def sqlite_wal_summary(entries: list[dict[str, Any]]) -> dict[str, int | float]:
@@ -96,7 +83,6 @@ class ReportBuilder:
         orc_id: str | None,
         output_folder: str,
         *,
-        registry_replay: list[dict[str, Any]] | None = None,
         sqlite_wal: list[dict[str, Any]] | None = None,
     ):
         self.timestamp = timestamp
@@ -108,7 +94,6 @@ class ReportBuilder:
         self.parsing_errors = []
         self.run_results = []
         self.summary_builder = {}
-        self.registry_replay = registry_replay
         self.sqlite_wal = sqlite_wal
 
     def add_extract_error(self, error: str):
@@ -154,10 +139,6 @@ class ReportBuilder:
             self.parsing_errors,
             summary,
             self.run_results,
-            self.registry_replay,
-            registry_replay_summary(self.registry_replay)
-            if self.registry_replay is not None
-            else None,
             self.sqlite_wal,
             sqlite_wal_summary(self.sqlite_wal) if self.sqlite_wal is not None else None,
         )

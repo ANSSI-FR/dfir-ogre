@@ -344,14 +344,14 @@ def _stable_file(evidence: RegistryEvidence):
             raise RegistryInputError("input_changed", f"Registry input changed during reading: {path}")
 
 
-def _read_log(evidence: RegistryEvidence, limit: int) -> tuple[bytes, str]:
+def _read_log(evidence: RegistryEvidence, limit: int) -> bytes:
     with _stable_file(evidence) as (stream, size):
         if size > limit:
             raise RegistryInputError("limit_exceeded", "Registry log size exceeds the read limit")
         data = stream.read(size + 1)
         if len(data) != size or evidence.declared_size not in (None, size):
             raise RegistryInputError("input_changed", "Registry log size changed")
-    return data, hashlib.sha256(data).hexdigest()
+    return data
 
 
 def _read_digest(stream, initial: bytes, size: int) -> str:
@@ -394,7 +394,7 @@ def _log_report(evidence: RegistryEvidence, digest: str | None = None, **diagnos
 
 def _read_logs(
     selected: dict[str, RegistryEvidence], records: dict[str, dict[str, Any]],
-    log_limit: int, budget: int,
+    log_limit: int, budget: int, include_hashes: bool,
 ) -> tuple[list[tuple[str, bytes]], str | None]:
     declared = 0
     batches = defaultdict(list)
@@ -419,13 +419,14 @@ def _read_logs(
     logs = []
     for slot, evidence in selected.items():
         try:
-            data, digest = _read_log(evidence, min(log_limit, budget))
+            data = _read_log(evidence, min(log_limit, budget))
         except OSError as error:
             reason = getattr(error, "reason", "io_error")
             records[slot].update(disposition="rejected", reason=reason, error=str(error))
             return [], reason
         budget -= len(data)
-        records[slot]["sha256"] = digest
+        if include_hashes:
+            records[slot]["sha256"] = hashlib.sha256(data).hexdigest()
         logs.append((slot, data))
     return logs, None
 
@@ -434,6 +435,8 @@ def prepare_registry_hive(
     primary: RegistryEvidence,
     selection: RegistryLogSelection | Callable[[], RegistryLogSelection],
     work_dir: Path,
+    *,
+    include_hashes: bool = True,
 ) -> PreparedRegistryHive | None:
     """Probe selected evidence, then read logs and stage a copy for a dirty hive."""
     import dfir_ogre_common
@@ -484,19 +487,23 @@ def prepare_registry_hive(
                 elif size > min(hive_limit, input_limit):
                     reason = "limit_exceeded"
                 else:
-                    native_logs, reason = _read_logs(selected.logs, records, log_limit, input_limit - size)
+                    native_logs, reason = _read_logs(
+                        selected.logs, records, log_limit, input_limit - size, include_hashes
+                    )
                 if reason is not None:
                     report.update(status="unrecovered", reason=reason)
                     for record in records.values():
                         if record["reason"] is None:
                             record["reason"] = reason
+            digest = None
             if native_logs:
                 stream.seek(0)
                 body = stream.read(size + 1)
                 if len(body) != size or body[:len(header)] != header:
                     raise RegistryInputError("input_changed", "Registry hive size changed")
-                digest = hashlib.sha256(body).hexdigest()
-            else:
+                if include_hashes:
+                    digest = hashlib.sha256(body).hexdigest()
+            elif include_hashes:
                 digest = _read_digest(stream, header, size)
         primary_digest = digest
         if native_logs:
@@ -513,9 +520,9 @@ def prepare_registry_hive(
                 records[log["slot"]].update(log)
             report.update(diagnostic)
             if copy is not None:
-                copied_digest = hashlib.sha256(copy).hexdigest()
                 effective = _publish_copy(primary, copy, work_dir)
-                copy_digest = copied_digest
+                if include_hashes:
+                    copy_digest = hashlib.sha256(copy).hexdigest()
     except OSError as error:
         if not recognized:
             return None

@@ -22,7 +22,7 @@ from .logging import init_logger
 from .plugin_output import plan_plugin_output
 from .plugin_publication import staged_output
 from .registry_replay import plugin_registry_evidence
-from .reports import registry_replay_summary, sqlite_wal_summary
+from .reports import sqlite_wal_summary
 from .run_preparation import RegistryReplayPreparation
 from .sqlite_wal import SQLiteWalPreparation
 from .sqlite_wal_evidence import plugin_sqlite_evidence
@@ -151,7 +151,7 @@ def _run_plugin_direct(args, workspace_name=None):
             and getattr(description, "accepts_sqlite_wal", False) is True
         )
         plan = plan_plugin_output(
-            args, root, plugin, registry_replay=registry_replay, sqlite_wal=sqlite_wal,
+            args, root, plugin, sqlite_wal=sqlite_wal,
         )
     except Exception as error:
         logger.error(f"Invalid plugin output configuration: {error}")
@@ -170,7 +170,7 @@ def _run_plugin_direct(args, workspace_name=None):
         with ExitStack() as stack:
             stage_name = workspace_name
             workspace = None
-            if plan.registry_replay_file is not None or plan.sqlite_wal_file is not None:
+            if registry_replay or plan.sqlite_wal_file is not None:
                 folder = Path(plan.output.output_folder)
                 folder.mkdir(parents=True, exist_ok=True)
                 workspace = folder / (workspace_name or f".ogre-plugin-{uuid4().hex}")
@@ -180,26 +180,12 @@ def _run_plugin_direct(args, workspace_name=None):
 
             output = stack.enter_context(staged_output(plan.output, stage_name))
             filename = args.filename
-            if workspace is not None and plan.registry_replay_file is not None:
+            if workspace is not None and registry_replay:
                 primary, select_logs = plugin_registry_evidence(Path(filename))
                 replay = RegistryReplayPreparation(workspace / "registry-replay")
-                effective_path = replay.path_for(primary, select_logs, plugin)
+                effective_path = replay.path_for(primary, select_logs)
                 if effective_path != primary.path:
                     filename = str(effective_path)
-                entries = replay.reports()
-                report_file = workspace / "registry-replay.json"
-                report_file.write_text(
-                    json.dumps(
-                        {
-                            "registry_replay": entries,
-                            "registry_replay_summary": registry_replay_summary(entries),
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                report_file.rename(
-                    Path(output.output_folder) / plan.registry_replay_file.name
-                )
 
             if workspace is not None and plan.sqlite_wal_file is not None:
                 primary, select_wal = plugin_sqlite_evidence(Path(args.filename))

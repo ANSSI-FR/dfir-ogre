@@ -43,7 +43,6 @@ from .logging import init_logger
 from .output_naming import OutputNameRegistry, expand_relative_path
 from .process_runner import read_source_timezone_with_timeout
 from .registry_replay import (
-    PreparedRegistryHive,
     RegistryEvidence,
     RegistryEvidenceIndex,
     RegistryInputError,
@@ -397,35 +396,32 @@ class ArchivePlanResult:
     runs: RunConfigGrouper
     errors: list[str]
     last_archive: str
-    registry_replay: list[dict[str, Any]] | None = None
     sqlite_wal: list[dict[str, Any]] | None = None
 
 
 class RegistryReplayPreparation:
-    """Prepare selected registry hives once and track their consuming mappings."""
+    """Prepare and log each selected hive once, reusing its effective path."""
 
     def __init__(self, work_dir: Path):
         self.work_dir = work_dir
-        self._prepared: dict[
-            tuple[str, str, str | None, str], PreparedRegistryHive | None
-        ] = {}
+        self._prepared: dict[tuple[str, str, str | None, str], Path] = {}
 
     def path_for(
         self,
         primary: RegistryEvidence,
         select_logs: Callable[[], RegistryLogSelection],
-        mapping_label: str,
     ) -> Path:
         identity = primary.identity
         if identity not in self._prepared:
-            prepared = prepare_registry_hive(primary, select_logs, self.work_dir)
-            self._prepared[identity] = prepared
+            prepared = prepare_registry_hive(
+                primary, select_logs, self.work_dir, include_hashes=logger.isEnabledFor(logging.DEBUG)
+            )
+            self._prepared[identity] = prepared.effective_path if prepared else primary.path
             if prepared is not None:
                 report = prepared.report
-                report["mappings"] = []
                 logger.info(
                     "Registry replay hive=%r volume=%r snapshot=%r "
-                    "status=%s entries=%d reason=%s preparation_ms=%.3f",
+                    "status=%s entries=%d reason=%s preparation_ms=%.3f engine_ms=%.3f",
                     primary.original_path or primary.member_path,
                     primary.volume_id,
                     primary.snapshot_id,
@@ -433,17 +429,10 @@ class RegistryReplayPreparation:
                     report["entries_applied"],
                     report.get("reason") or "-",
                     report["preparation_ms"],
+                    report["engine_ms"],
                 )
-        prepared = self._prepared[identity]
-        if prepared is None:
-            return primary.path
-        mappings = prepared.report["mappings"]
-        if mapping_label not in mappings:
-            mappings.append(mapping_label)
-        return prepared.effective_path
-
-    def reports(self) -> list[dict[str, Any]]:
-        return [result.report for result in self._prepared.values() if result is not None]
+                logger.debug("Registry replay diagnostics: %s", report)
+        return self._prepared[identity]
 
 
 class MappingRunPlanner:
@@ -514,7 +503,6 @@ class MappingRunPlanner:
         self,
         hive: RegistryEvidence,
         registry_evidence: RegistryEvidenceIndex | None,
-        mapping_label: str,
     ) -> Path | None:
         if hive.identity not in self.system_hives:
             path = None
@@ -528,7 +516,7 @@ class MappingRunPlanner:
                     effective = hive.path
                     if self.registry_replay is not None and registry_evidence is not None:
                         effective = self.registry_replay.path_for(
-                            hive, lambda: registry_evidence.select(hive), mapping_label
+                            hive, lambda: registry_evidence.select(hive)
                         )
                 path = effective
             except (OSError, RuntimeError) as error:
@@ -596,7 +584,6 @@ class MappingRunPlanner:
                     self.registry_replay.path_for(
                         primary,
                         lambda: registry_evidence.select(primary),
-                        mapping.mapping_label,
                     )
                 )
             if (
@@ -634,12 +621,12 @@ class MappingRunPlanner:
                 if hive is not None:
                     timezone_inputs.append((batch_entry, hive.identity))
                     if parser_definition.accepts_source_timezone:
-                        path = self._prepare_system_hive(hive, registry_evidence, mapping.mapping_label)
+                        path = self._prepare_system_hive(hive, registry_evidence)
                         self._resolve_source_timezone(hive, path)
                 if parser_definition.accepts_system_hive:
                     system = hive or source_timezone_evidence.select(primary, allow_profile_volume=True)
                     if system is not None:
-                        path = self._prepare_system_hive(system, registry_evidence, mapping.mapping_label)
+                        path = self._prepare_system_hive(system, registry_evidence)
                         if path is not None:
                             batch_entry.system_hive = str(path)
                             batch_entry.system_hive_source = system.original_path or system.member_path
@@ -746,7 +733,6 @@ class ArchiveRunPlanner:
             grouper,
             errors,
             last_archive,
-            replay_preparation.reports() if replay_preparation is not None else None,
             (wal_preparation.reports() or None) if wal_preparation is not None else None,
         )
 
@@ -849,7 +835,6 @@ class PrepareRunResult:
     tmp_folder: str
     source_folder: str | None = None
     run_id: str | None = None
-    registry_replay: list[dict[str, Any]] | None = None
     sqlite_wal: list[dict[str, Any]] | None = None
 
 
@@ -924,7 +909,6 @@ def prepare_runs(
         context.configuration.output_folder,
         report_folder,
         context.configuration.temp_folder,
-        registry_replay=plan.registry_replay,
         sqlite_wal=plan.sqlite_wal,
     )
 
@@ -1025,6 +1009,5 @@ def prepare_folder_runs(
         configuration.temp_folder,
         str(root),
         Path(configuration.temp_folder).name,
-        replay_preparation.reports() if replay_preparation is not None else None,
         (wal_preparation.reports() or None) if wal_preparation is not None else None,
     )

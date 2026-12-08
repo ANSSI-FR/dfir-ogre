@@ -10,8 +10,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
-from unittest import TestCase, mock, skipUnless
+from unittest import TestCase, skipUnless
 
 from .hardening_helpers import registry_dirt_fixture
 
@@ -368,7 +367,7 @@ class TestPluginCli(TestCase):
                         {name: b"existing evidence\n"},
                     )
 
-    def test_registry_replay_reports_eligible_plugin_and_respects_dry_run(self):
+    def test_registry_replay_dry_run_plans_only_parser_outputs(self):
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             dry_run = self.run_fixture(
@@ -376,33 +375,14 @@ class TestPluginCli(TestCase):
                 extra_args=("--registry_replay", "--dry_run"),
             )
             self.assertEqual(dry_run.returncode, 0, self.logs(dry_run))
-            self.assertIn(
-                str(folder / "output" / "exception.registry-replay.json"),
+            self.assertEqual(
                 json.loads(dry_run.stdout)["files"],
+                [str(folder / "output" / "exception.fixture.jsonl")],
             )
             self.assertFalse((folder / "output").exists())
             self.assertNotIn("Registry replay", self.logs(dry_run))
 
-            result = self.run_fixture(
-                folder, "success", parser="CollectorFixture",
-                extra_args=("--registry_replay",),
-            )
-            self.assertEqual(result.returncode, 0, self.logs(result))
-            sidecar = folder / "output" / "success.registry-replay.json"
-            self.assertEqual(
-                json.loads(sidecar.read_text()),
-                {
-                    "registry_replay": [],
-                    "registry_replay_summary": {
-                        "hives_evaluated": 0,
-                        "total_preparation_ms": 0.0,
-                        "total_engine_ms": 0.0,
-                    },
-                },
-            )
-            self.assertFalse(list((folder / "output").glob(".ogre-plugin-*")))
-
-    def test_registry_replay_output_collision_preserves_existing_sidecar(self):
+    def test_registry_replay_ignores_existing_legacy_sidecar(self):
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             sidecar = folder / "output" / "success.registry-replay.json"
@@ -414,10 +394,9 @@ class TestPluginCli(TestCase):
                 extra_args=("--registry_replay",),
             )
 
-            self.assertNotEqual(result.returncode, 0, self.logs(result))
-            self.assertIn("already exists", self.logs(result))
+            self.assertEqual(result.returncode, 0, self.logs(result))
             self.assertEqual(sidecar.read_text(), "existing")
-            self.assertEqual(list(sidecar.parent.iterdir()), [sidecar])
+            self.assertTrue((sidecar.parent / "success.fixture.jsonl").is_file())
 
     def test_registry_replay_delivers_recovered_copy_to_declared_plugin(self):
         with TemporaryDirectory() as directory:
@@ -437,11 +416,7 @@ class TestPluginCli(TestCase):
             data = json.loads((output / "registry.fixture.jsonl").read_text())
             self.assertEqual(data["value"], "42")
             self.assertEqual(data["ogre_md"]["archive_filename"], str(folder / "SYSTEM"))
-            report = json.loads((output / "registry.registry-replay.json").read_text())
-            replay, = report["registry_replay"]
-            self.assertEqual(replay["status"], "recovered")
-            self.assertEqual(replay["mappings"], ["CollectorFixture"])
-            self.assertEqual(report["registry_replay_summary"]["hives_evaluated"], 1)
+            self.assertFalse((output / "registry.registry-replay.json").exists())
             self.assertIn("status=recovered entries=1", self.logs(result))
             self.assertFalse(list(output.glob(".ogre-plugin-*")))
             self.assertEqual((folder / "SYSTEM").read_bytes(), primary)
@@ -459,6 +434,8 @@ class TestPluginCli(TestCase):
         with TemporaryDirectory() as directory:
             folder = Path(directory)
             configuration = folder / "ogre.yaml"
+            primary, log = registry_dirt_fixture()
+            (folder / "SYSTEM.LOG1").write_bytes(log)
             for setting, flags, expected in (
                 ("false", (), False),
                 ("false", ("--registry_replay",), True),
@@ -467,57 +444,14 @@ class TestPluginCli(TestCase):
                 with self.subTest(setting=setting, flags=flags):
                     configuration.write_text(f"registry_replay: {setting}\n")
                     result = self.run_fixture(
-                        folder, "exception", parser="CollectorFixture",
-                        extra_args=("--configuration", str(configuration), "--dry_run", *flags),
+                        folder, "SYSTEM", parser="CollectorFixture", content=primary,
+                        extra_args=("--configuration", str(configuration), "--output_name",
+                                    f"config_{setting}_{len(flags)}", *flags),
                     )
                     self.assertEqual(result.returncode, 0, self.logs(result))
-                    files = json.loads(result.stdout)["files"]
-                    self.assertEqual(
-                        any(name.endswith(".registry-replay.json") for name in files), expected,
-                    )
-
-    def test_registry_replay_sidecar_write_failure_cleans_private_workspace(self):
-        from ogre.plugin_runner import _run_plugin_direct
-
-        with TemporaryDirectory() as directory:
-            folder = Path(directory)
-            library = "cli_sidecar_writer"
-            (folder / f"{library}.py").write_text(
-                WORKER_LIBRARY.replace("CollectorFixture", "SidecarWriterFixture")
-            )
-            self.addCleanup(sys.modules.pop, library, None)
-            configuration = folder / "plugin.xml"
-            configuration.write_text(f'<plugin parser="SidecarWriterFixture">{MAPPING}</plugin>')
-            filename = folder / "success"
-            filename.write_bytes(b"fixture")
-            output = folder / "output"
-            args = SimpleNamespace(
-                computer_name="host",
-                filename=str(filename),
-                include_empty=False,
-                library=library,
-                output_date_format=None,
-                output_folder=str(output),
-                output_format=None,
-                params=None,
-                plugin_config=str(configuration),
-                registry_replay=True,
-                timeline=False,
-            )
-            original_write_text = Path.write_text
-
-            def broken_write(path, text, *args, **kwargs):
-                if path.name == "registry-replay.json":
-                    original_write_text(path, text[:4], *args, **kwargs)
-                    raise OSError("sidecar write failed")
-                return original_write_text(path, text, *args, **kwargs)
-
-            with mock.patch.object(sys, "path", [str(folder), *sys.path]):
-                with mock.patch.object(Path, "write_text", broken_write):
-                    with self.assertLogs("ogre.plugin_runner", level="ERROR") as errors:
-                        self.assertFalse(_run_plugin_direct(args))
-            self.assertIn("sidecar write failed", errors.output[0])
-            self.assertEqual(list(output.iterdir()), [])
+                    self.assertEqual("status=recovered" in self.logs(result), expected)
+                    output = folder / "output" / f"config_{setting}_{len(flags)}.fixture.jsonl"
+                    self.assertEqual(json.loads(output.read_text())["value"], "42" if expected else "7")
 
     def test_repeated_default_command_errors_instead_of_appending(self):
         with TemporaryDirectory() as directory:

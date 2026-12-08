@@ -16,7 +16,6 @@ from ogre.configuration import Configuration, Mapping
 from ogre.dfir_orc_unpack import FileMapping, OrcOutcome, UnpackResult
 from ogre.parser_execution import run_batch_parser, run_parser
 from ogre.registry_replay import RegistryEvidence, plugin_registry_evidence
-from ogre.reports import registry_replay_summary
 from ogre.run_preparation import (
     ArchiveRunPlanner,
     BatchEntryBuilder,
@@ -831,12 +830,13 @@ class TestRegistryReplayDistribution(TempFolderTestCase):
                 side_effect=[0, 5_000_000, 15_000_000, 25_000_000, 30_000_000, 37_000_000],
             ),
             patch("dfir_ogre_common.recover_registry_hive", wraps=recover_registry_hive) as recover,
+            patch("ogre.registry_replay._read_digest", side_effect=AssertionError("unexpected full hive read")),
             self.assertLogs("ogre.run_preparation", level="INFO") as logs,
         ):
-            recovered = replay.path_for(dirty, select_dirty, "unit")
-            self.assertEqual(replay.path_for(dirty, select_dirty, "batch"), recovered)
-            self.assertEqual(replay.path_for(clean, select_clean, "unit"), clean_path)
-            self.assertEqual(replay.path_for(clean, select_clean, "batch"), clean_path)
+            recovered = replay.path_for(dirty, select_dirty)
+            self.assertEqual(replay.path_for(dirty, select_dirty), recovered)
+            self.assertEqual(replay.path_for(clean, select_clean), clean_path)
+            self.assertEqual(replay.path_for(clean, select_clean), clean_path)
 
         recover.assert_called_once()
         select_dirty.assert_called_once()
@@ -844,15 +844,8 @@ class TestRegistryReplayDistribution(TempFolderTestCase):
         self.assertEqual(len(logs.output), 2)
         self.assertIn("status=recovered entries=1 reason=- preparation_ms=25.000", logs.output[0])
         self.assertIn("status=clean entries=0 reason=- preparation_ms=7.000", logs.output[1])
-        entries = replay.reports()
-        self.assertEqual(
-            [(entry["preparation_ms"], entry["engine_ms"], entry["mappings"]) for entry in entries],
-            [(25.0, 10.0, ["unit", "batch"]), (7.0, 0.0, ["unit", "batch"])],
-        )
-        self.assertEqual(
-            registry_replay_summary(entries),
-            {"hives_evaluated": 2, "total_preparation_ms": 32.0, "total_engine_ms": 10.0},
-        )
+        self.assertIn("engine_ms=10.000", logs.output[0])
+        self.assertIn("engine_ms=0.000", logs.output[1])
 
     def test_unrecovered_hive_reuses_original_path_and_one_diagnostic(self):
         root = Path(self.temp_folder).resolve()
@@ -862,14 +855,11 @@ class TestRegistryReplayDistribution(TempFolderTestCase):
         evidence, select_logs = plugin_registry_evidence(primary_path)
         replay = RegistryReplayPreparation(root / "work")
         with self.assertLogs("ogre.run_preparation", level="INFO") as logs:
-            self.assertEqual(replay.path_for(evidence, select_logs, "unit"), primary_path)
-            self.assertEqual(replay.path_for(evidence, select_logs, "batch"), primary_path)
+            self.assertEqual(replay.path_for(evidence, select_logs), primary_path)
+            self.assertEqual(replay.path_for(evidence, select_logs), primary_path)
 
         self.assertEqual(len(logs.output), 1)
-        diagnostic, = replay.reports()
-        self.assertEqual(diagnostic["status"], "unrecovered")
-        self.assertEqual(diagnostic["reason"], "no_logs")
-        self.assertEqual(diagnostic["mappings"], ["unit", "batch"])
+        self.assertIn("status=unrecovered entries=0 reason=no_logs", logs.output[0])
         self.assertFalse((root / "work").exists())
 
     def test_collection_replays_only_capable_readers(self):
@@ -985,10 +975,7 @@ class RegistryFileCopy(OgreBatchedPlugin):
                 self.assertEqual(prepared.errors, [])
                 self.assertEqual(len(logs.output), 1)
                 self.assertIn("status=recovered entries=1", logs.output[0])
-                entry, = prepared.registry_replay
-                self.assertCountEqual(entry["mappings"], ["native", "external"])
-                self.assertEqual(entry["primary"]["member_path"], "hives/SYSTEM")
-                self.assertEqual(entry["logs"][0]["member_path"], "hives/SYSTEM.LOG1")
+                self.assertIn("hives/SYSTEM", logs.output[0])
 
                 for run in prepared.runs.map.values():
                     result = (
@@ -1016,7 +1003,6 @@ class RegistryFileCopy(OgreBatchedPlugin):
                         disabled = prepare_folder_runs(str(config), str(source), "host")
                     else:
                         disabled = prepare_runs(str(config), str(archive), None)
-                self.assertIsNone(disabled.registry_replay)
                 for run in disabled.runs.map.values():
                     for entry in run.batch_entries:
                         self.assertEqual(Path(entry.file).read_bytes(), primary)
