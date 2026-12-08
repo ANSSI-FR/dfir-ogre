@@ -2,12 +2,14 @@ import os
 import csv
 import io
 from pathlib import Path
+from unittest.mock import patch
 
 import py7zr
 import yaml
 
 from ogre.configuration import Mapping, load_mapping
 from ogre.dfir_orc_unpack import load_archive_metadata, unpack_dfir_orc
+from ogre.orc_mapping import read_getthis_mappings
 
 from .hardening_helpers import TempFolderTestCase
 
@@ -116,6 +118,63 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
         self.assertEqual(Path(mapped.file).read_bytes(), b"present")
         self.assertEqual(len(result.errors), 1)
         self.assertIn("missing.data", result.errors[0])
+
+    def test_nested_archive_matching_reuses_getthis_member_listing(self):
+        work = Path(self.temp_folder)
+        inner = work / "inner.7z"
+        main = work / "main.7z"
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.writestr(b"sample", "sample.data")
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+        mapping = [Mapping(r".*\.data$", None, "unused.xml", "sample", True, False, 10, {}, [])]
+        for inventory in (False, True):
+            with self.subTest(inventory=inventory), patch(
+                "ogre.orc_unpacker.py7zr.SevenZipFile", wraps=py7zr.SevenZipFile,
+            ) as opened:
+                result = unpack_dfir_orc(
+                    str(main), None, None, mapping, str(work / "output"),
+                    registry_replay=inventory,
+                )
+                self.assertEqual(result.errors, [])
+                (matched,) = result.valid_mapping
+                self.assertEqual(Path(matched.file).read_bytes(), b"sample")
+                self.assertEqual(
+                    [Path(call.args[0]).name for call in opened.call_args_list].count(inner.name), 1,
+                )
+
+    def test_nested_archive_changed_after_getthis_is_listed_again(self):
+        work = Path(self.temp_folder)
+        inner = work / "inner.7z"
+        main = work / "main.7z"
+        changed = work / "changed.7z"
+        with py7zr.SevenZipFile(inner, "w") as archive:
+            archive.writestr(
+                b"SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\r\n"
+                b"sample.data,C:\\sample.txt,,,\r\n", "GetThis.csv",
+            )
+            archive.writestr(b"before", "sample.data")
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(inner, inner.name)
+        with py7zr.SevenZipFile(changed, "w") as archive:
+            archive.writestr(b"after", "sample.data")
+            archive.writestr(b"new", "added.data")
+
+        def replace_after_index(csv_path, archive_path, *args, **kwargs):
+            rows = read_getthis_mappings(csv_path, archive_path, *args, **kwargs)
+            changed.replace(archive_path)
+            return rows
+
+        mapping = [Mapping(r".*\.data$", None, "unused.xml", "sample", True, False, 10, {}, [])]
+        with patch("ogre.orc_unpacker.read_getthis_mappings", side_effect=replace_after_index):
+            result = unpack_dfir_orc(
+                str(main), None, None, mapping, str(work / "output"), registry_replay=True,
+            )
+        self.assertEqual(result.errors, [])
+        matched = {entry.archive_file: entry for entry in result.valid_mapping}
+        self.assertEqual(Path(matched["added.data"].file).read_bytes(), b"new")
+        self.assertEqual(Path(matched["sample.data"].file).read_bytes(), b"after")
+        self.assertEqual(matched["sample.data"].registry_evidence.provenance_error, "input_changed")
 
     def test_root_getthis_routes_original_names_and_attaches_provenance(self):
         work = Path(self.temp_folder)

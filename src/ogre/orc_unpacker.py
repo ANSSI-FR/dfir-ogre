@@ -360,14 +360,15 @@ def unpack_dfir_orc(
         if source_signature is not None else None
     )
 
+    archive_file_mapping, original_file_mapping = partition_mappings(mapping)
+    nested_listings = {}
     # Build file mapping for original files in the archive
     originals_by_archive, mapping_errors = _build_file_mapping(
         archive, sub_archives, inner_archive_password, archive_extract_folder,
         evidence_inventory=evidence_inventory, main_password=password,
+        nested_listings=nested_listings if archive_file_mapping else None,
     )
     errors.extend(mapping_errors)
-
-    archive_file_mapping, original_file_mapping = partition_mappings(mapping)
 
     valid_map = []
     valid_archive_mapping = []
@@ -382,6 +383,7 @@ def unpack_dfir_orc(
             password,
             inner_archive_password,
             archive_extract_folder,
+            nested_listings,
         )
 
         for mapping_candidate in archive_mapping:
@@ -491,6 +493,7 @@ def _build_file_mapping(
     *,
     evidence_inventory: _ArchiveEvidenceInventory | None = None,
     main_password: str | None = None,
+    nested_listings: dict[str, tuple[tuple[int, ...], list[str]]] | None = None,
 ) -> tuple[dict[str, list[OriginalNameMapping]], list[str]]:
     """
     Read collection CSVs at any depth in each sub-archive.
@@ -516,7 +519,8 @@ def _build_file_mapping(
         rows: list[OriginalNameMapping] = []
         unreadable: set[PurePosixPath] = set()
         try:
-            signature = _archive_signature(archive) if evidence_inventory is not None else None
+            save_listing = nested_listings is not None and not is_main
+            signature = _archive_signature(archive) if evidence_inventory is not None or save_listing else None
             with py7zr.SevenZipFile(archive, password=archive_password) as file7z:
                 archive_members = list(file7z.files) if evidence_inventory is not None else None
                 if archive_members is None:
@@ -527,6 +531,8 @@ def _build_file_mapping(
                     counts = Counter(os.path.normcase(PurePosixPath(
                         member.replace("\\", "/")
                     ).as_posix()) for member in file_list)
+                if save_listing:
+                    nested_listings[archive] = signature, file_list
                 for file in file_list:
                     normalized = PurePosixPath(file.replace("\\", "/"))
                     if normalized.name.casefold() != FILE_NAME_MAPPING.casefold():
@@ -607,6 +613,7 @@ def _match_original_files(
     if not patterns:
         return []
 
+    check_short_names = any(mapping.skip_short_name for mapping, _ in patterns)
     file_mappings: list[FileMapping] = []
     for archive, originals in originals_by_archive.items():
         is_main = archive == main_archive
@@ -622,10 +629,9 @@ def _match_original_files(
         candidates: list[FileMapping] = []
         for original in originals:
             member = original.sample_name
+            is_short_name = check_short_names and WINDOWS_SHORT_FILE_PATTERN.match(original.original_name)
             for mapping, pattern in patterns:
-                if mapping.skip_short_name and WINDOWS_SHORT_FILE_PATTERN.match(
-                    original.original_name
-                ):
+                if mapping.skip_short_name and is_short_name:
                     continue
                 if not pattern.match(original.original_name):
                     continue
@@ -712,6 +718,7 @@ def _match_archive_files(
     password: str | None,
     inner_archive_password: str | None,
     archive_extract_folder: str,
+    nested_listings: dict[str, tuple[tuple[int, ...], list[str]]],
 ) -> list[FileMapping]:
     patterns = [
         (mapping, compile_mapping_pattern(mapping, "archive_file_pattern"))
@@ -757,6 +764,7 @@ def _match_archive_files(
                 archive_extract_folder,
                 patterns,
                 build_original_lookup(originals_by_archive.get(sub_archive, [])),
+                nested_listings.get(sub_archive),
             )
             candidates.extend(nested)
         except Exception as error:
@@ -770,16 +778,19 @@ def _match_inner_archive_files(
     archive_extract_folder: str,
     patterns: list[tuple[Mapping, re.Pattern[str]]],
     originals: dict[str, OriginalNameMapping],
+    listing: tuple[tuple[int, ...], list[str]] | None,
 ) -> list[FileMapping]:
     extract_folder = _inner_archive_extract_folder(archive, archive_extract_folder)
     os.makedirs(extract_folder, exist_ok=True)
     nested_member = Path(archive).relative_to(
         Path(archive_extract_folder) / INNER_TEMP_ARCHIVE
     ).as_posix()
-    with py7zr.SevenZipFile(archive, password=password) as nested:
-        candidates = _match_archive_members(
-            nested.getnames(), patterns, originals, extract_folder, nested_member
-        )
+    if listing is not None and _archive_signature(archive) == listing[0]:
+        members = listing[1]
+    else:
+        with py7zr.SevenZipFile(archive, password=password) as nested:
+            members = nested.getnames()
+    candidates = _match_archive_members(members, patterns, originals, extract_folder, nested_member)
 
     _extract_mapped_members(archive, password, extract_folder, candidates)
     return candidates
