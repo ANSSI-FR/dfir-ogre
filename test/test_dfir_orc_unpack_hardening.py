@@ -156,6 +156,52 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             ],
         )
 
+    def test_original_routing_prefers_matching_long_name_for_extensionless_alias(self):
+        work = Path(self.temp_folder)
+        main = work / "collection.7z"
+        index = (
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\n"
+            "paired.data,\\Windows\\System32\\Tasks\\QUEUER~1,,,live\n"
+            "paired.data,\\Windows\\System32\\Tasks\\QueueReporting,,,live\n"
+            "only.data,\\Windows\\System32\\Tasks\\REPORT~1,,,live\n"
+            "other.data,\\Windows\\System32\\Tasks\\Reporting,,,live\n"
+        )
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.writestr(index.encode(), "GetThis.csv")
+            for name in ("paired.data", "only.data", "other.data"):
+                archive.writestr(b"<Task/>", name)
+
+        base = {
+            "original_file_pattern": r".*\\Tasks\\.+$",
+            "plugin_file": "unused.xml",
+            "output": ["raw_data"],
+        }
+        mappings = [
+            load_mapping({**base, "mapping_label": "default"}, 3600, True),
+            load_mapping({
+                **base, "mapping_label": "all_names", "skip_original_short_name": False,
+            }, 3600, True),
+            load_mapping({
+                **base, "mapping_label": "alias_only",
+                "original_file_pattern": r".*\\QUEUER~1$",
+            }, 3600, True),
+        ]
+        result = unpack_dfir_orc(str(main), None, None, mappings, str(work / "output"))
+
+        self.assertEqual(result.errors, [])
+        self.assertCountEqual(
+            [
+                (entry.mapping.mapping_label, entry.original_file.rsplit("\\", 1)[-1])
+                for entry in result.valid_mapping
+            ],
+            [
+                ("default", "QueueReporting"), ("default", "REPORT~1"), ("default", "Reporting"),
+                ("all_names", "QUEUER~1"), ("all_names", "QueueReporting"),
+                ("all_names", "REPORT~1"), ("all_names", "Reporting"),
+                ("alias_only", "QUEUER~1"),
+            ],
+        )
+
     def test_nested_archive_matching_reuses_getthis_member_listing(self):
         work = Path(self.temp_folder)
         inner = work / "inner.7z"
