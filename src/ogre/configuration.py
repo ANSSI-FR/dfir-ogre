@@ -23,6 +23,7 @@ class Mapping:
     params: dict[str,Any]
     output: list[str]
     match_folder_path: bool = False
+    skip_named_streams: bool = False
 
 
 @dataclass
@@ -86,6 +87,9 @@ def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Map
 
     timeout = dict.pop("timeout", default_timeout)
     match_folder_path = dict.pop("match_folder_path", False)
+    skip_named_streams = dict.pop("skip_named_streams", False)
+    if not isinstance(skip_named_streams, bool):
+        raise ValueError("skip_named_streams must be a YAML boolean")
 
     return Mapping(
         archive_file_pattern,
@@ -98,6 +102,7 @@ def load_mapping(dict: dict, default_timeout: int, force_nake_case: bool) -> Map
         dict,
         output,
         match_folder_path,
+        skip_named_streams,
     )
 
 

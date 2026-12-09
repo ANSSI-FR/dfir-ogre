@@ -34,6 +34,8 @@ from .sqlite_wal_evidence import SQLiteWalEvidenceIndex
 
 logger = logging.getLogger(__name__)
 
+_EXTENSIONLESS_SHORT_NAME = re.compile(r"(?:^|[\\/])(?=[^\\/]{1,8}\Z)[^\\/.\s]+~[0-9]+\Z")
+
 
 class UnsafeArchivePathError(ValueError):
     pass
@@ -598,6 +600,27 @@ def _check_extracted_files(
             )
 
 
+def _long_names_for_extensionless_aliases(
+    originals: list[OriginalNameMapping],
+) -> dict[str, list[OriginalNameMapping]]:
+    aliases = {
+        row.sample_name for row in originals
+        if "~" in row.original_name and _EXTENSIONLESS_SHORT_NAME.search(row.original_name)
+    }
+    long_names: dict[str, list[OriginalNameMapping]] = defaultdict(list)
+    if aliases:
+        for row in originals:
+            if row.sample_name not in aliases:
+                continue
+            if "~" in row.original_name and (
+                _EXTENSIONLESS_SHORT_NAME.search(row.original_name)
+                or WINDOWS_SHORT_FILE_PATTERN.match(row.original_name)
+            ):
+                continue
+            long_names[row.sample_name].append(row)
+    return long_names
+
+
 def _match_original_files(
     main_archive: str,
     originals_by_archive: dict[str, list[OriginalNameMapping]],
@@ -627,13 +650,29 @@ def _match_original_files(
         )
         to_extract = FilesToExtract()
         candidates: list[FileMapping] = []
+        long_names = _long_names_for_extensionless_aliases(originals) if check_short_names else {}
         for original in originals:
             member = original.sample_name
             is_short_name = check_short_names and WINDOWS_SHORT_FILE_PATTERN.match(original.original_name)
+            alternatives = (
+                long_names[member]
+                if member in long_names and _EXTENSIONLESS_SHORT_NAME.search(original.original_name)
+                else ()
+            )
             for mapping, pattern in patterns:
                 if mapping.skip_short_name and is_short_name:
                     continue
+                if mapping.skip_named_streams and original.attribute_name:
+                    continue
                 if not pattern.match(original.original_name):
+                    continue
+                if alternatives and mapping.skip_short_name and any(
+                    other.vss == original.vss
+                    and other.volume_id == original.volume_id
+                    and (other.attribute_name or "") == (original.attribute_name or "")
+                    and pattern.match(other.original_name)
+                    for other in alternatives
+                ):
                     continue
                 file = FileMapping(
                     file="",
