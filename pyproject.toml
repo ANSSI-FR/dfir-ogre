@@ -24,8 +24,8 @@ build-backend = "hatchling.build"
 packages = ["src/ogre"]
 
 [tool.uv.sources]
-dfir-ogre-common = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git", rev = "9ec98f1bad7acdf6ec42d3a4815b7eeaa0d252d8" }
-dfir-ogre-plugin-windows = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git", rev = "b2c5ff5ae588f4384b92d3f9e5c1fe6d34a8db3e" }
+dfir-ogre-common = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git", rev = "f9a9bafad86bb9d7daf07cfddfa4876920a4be56" }
+dfir-ogre-plugin-windows = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git", rev = "f591ea5df0f511dda3b0083642b782c74053adcc" }
 
 [tool.pyright]
 reportUnknownVariableType = "none"

@@ -905,7 +905,9 @@ class CollectorFixture(OgreBatchedPlugin):
     def parse(self, entries, plugin_file):
         entry = entries[0]
         for _ in range(2):
-            key, = Registry.load(entry.file, "").glob_keys(r"\data-test")
+            keys, errors = Registry.load(entry.file, "").glob_keys(r"\data-test")
+            assert not errors, errors
+            key, = keys
             value = key.value_data("dword")
         return write_value(entry, plugin_file, value)
 

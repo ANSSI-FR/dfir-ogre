@@ -64,7 +64,9 @@ def parse_result(input_file, plugin_file, run_config, metadata):
     report = RunReport()
     value = 'parsed'
     if mode == 'SYSTEM':
-        key, = Registry.load(input_file, '').glob_keys('\\\\data-test')
+        keys, errors = Registry.load(input_file, '').glob_keys('\\\\data-test')
+        report.add_errors(errors)
+        key, = keys
         value = str(key.value_data('dword'))
     with Output(run_config, PluginConfiguration.load(plugin_file), metadata) as output:
         record = Record()
