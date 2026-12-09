@@ -20,4 +20,5 @@ class TestMain(TestCase):
         with open('.tmp/timeline/WXPSP2.timeline.csv', 'r') as file:
             line_count = sum(1 for line in file)
 
-        self.assertEqual(line_count, 259097)
+        # The SystemInfo export contributes one undated row.
+        self.assertEqual(line_count, 259098)
