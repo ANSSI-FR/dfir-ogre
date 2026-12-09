@@ -633,6 +633,8 @@ def _match_original_files(
             for mapping, pattern in patterns:
                 if mapping.skip_short_name and is_short_name:
                     continue
+                if mapping.skip_named_streams and original.attribute_name:
+                    continue
                 if not pattern.match(original.original_name):
                     continue
                 file = FileMapping(

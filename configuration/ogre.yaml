@@ -319,6 +319,8 @@ mapping:
 
   # Scheduled task files collected by GetThis
   - original_file_pattern: '^(?:[A-Z]:)?\\Windows\\(?:System32\\Tasks\\.+|Tasks\\.+\.job)$'
+    # GetThis reports the same original path for a file and its named streams.
+    skip_named_streams: true
     plugin_file: $plugin_folder/scheduled_task_file.xml
     mapping_label: scheduled_task_files
     output:

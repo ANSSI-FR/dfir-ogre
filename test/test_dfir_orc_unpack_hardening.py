@@ -119,6 +119,43 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
         self.assertEqual(len(result.errors), 1)
         self.assertIn("missing.data", result.errors[0])
 
+    def test_scheduled_tasks_route_the_primary_stream_only(self):
+        work = Path(self.temp_folder)
+        main = work / "collection.7z"
+        index = (
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID,AttrType,AttrName\n"
+            "task.data,\\Windows\\System32\\Tasks\\ExchangeTask,,,,$DATA,\n"
+            "stream.data,\\Windows\\System32\\Tasks\\ExchangeTask,,,,$DATA,alternate\n"
+        )
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.writestr(index.encode(), "GetThis.csv")
+            archive.writestr(b"<Task/>", "task.data")
+            archive.writestr(b"alternate content", "stream.data")
+        shipped = yaml.safe_load(
+            (Path(__file__).resolve().parents[1] / "configuration" / "ogre.yaml").read_text()
+        )
+        task = next(
+            mapping for mapping in shipped["mapping"]
+            if mapping["mapping_label"] == "scheduled_task_files"
+        )
+        unfiltered = load_mapping(
+            {**task, "mapping_label": "unfiltered", "skip_named_streams": False},
+            3600, True,
+        )
+        result = unpack_dfir_orc(
+            str(main), None, None, [load_mapping(task, 3600, True), unfiltered],
+            str(work / "output"),
+        )
+        self.assertEqual(result.errors, [])
+        self.assertCountEqual(
+            [(entry.mapping.mapping_label, entry.archive_file) for entry in result.valid_mapping],
+            [
+                ("scheduled_task_files", "task.data"),
+                ("unfiltered", "task.data"),
+                ("unfiltered", "stream.data"),
+            ],
+        )
+
     def test_nested_archive_matching_reuses_getthis_member_listing(self):
         work = Path(self.temp_folder)
         inner = work / "inner.7z"
