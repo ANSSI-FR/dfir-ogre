@@ -202,6 +202,51 @@ class TestDfirOrcUnpackHardening(TempFolderTestCase):
             ],
         )
 
+    def test_original_routing_preserves_short_names_with_unproven_parent_identity(self):
+        work = Path(self.temp_folder)
+        main = work / "collection.7z"
+        prefix = r"\Windows\System32\Tasks"
+        pairs = [
+            ("different-frns", "FolderA", "FolderB", "1A", "2B", True),
+            ("different-paths", "FolderA", "FolderB", "", "", True),
+            ("conflicting-frns", "FolderA", "FolderA", "1A", "2B", True),
+            ("same-frn", "FOLDER~1", "FolderA", "1A", "1a", False),
+            ("same-parent-path", "FolderA", "foldera", "", "", False),
+        ]
+        index = io.StringIO()
+        writer = csv.writer(index)
+        writer.writerow([
+            "SampleName", "FullName", "CreationDate", "LastModificationDate",
+            "SnapshotID", "ParentFRN",
+        ])
+        expected = []
+        with py7zr.SevenZipFile(main, "w") as archive:
+            for name, short_dir, long_dir, short_frn, long_frn, keep_short in pairs:
+                member = f"{name}.data"
+                short = rf"{prefix}\{short_dir}\REPORT~1"
+                long = rf"{prefix}\{long_dir}\Reporting"
+                writer.writerow([member, short, "", "", "live", short_frn])
+                writer.writerow([member, long, "", "", "live", long_frn])
+                archive.writestr(b"<Task/>", member)
+                expected.append((member, long))
+                if keep_short:
+                    expected.append((member, short))
+            archive.writestr(index.getvalue().encode(), "GetThis.csv")
+
+        mapping = load_mapping({
+            "original_file_pattern": r".*\\Tasks\\.+$",
+            "plugin_file": "unused.xml",
+            "mapping_label": "scheduled_task_files",
+            "output": ["raw_data"],
+        }, 3600, True)
+        result = unpack_dfir_orc(str(main), None, None, [mapping], str(work / "output"))
+
+        self.assertEqual(result.errors, [])
+        self.assertCountEqual(
+            [(entry.archive_file, entry.original_file) for entry in result.valid_mapping],
+            expected,
+        )
+
     def test_nested_archive_matching_reuses_getthis_member_listing(self):
         work = Path(self.temp_folder)
         inner = work / "inner.7z"

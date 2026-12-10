@@ -25,7 +25,7 @@ packages = ["src/ogre"]
 
 [tool.uv.sources]
 dfir-ogre-common = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git", rev = "f9a9bafad86bb9d7daf07cfddfa4876920a4be56" }
-dfir-ogre-plugin-windows = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git", rev = "b99c196264aa134471c674f3dbd318e1bed1a176" }
+dfir-ogre-plugin-windows = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git", rev = "fe51fac16cba5b3761bcdbdd1fb0a950ca986f54" }
 
 [tool.pyright]
 reportUnknownVariableType = "none"

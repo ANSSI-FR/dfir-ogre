@@ -621,6 +621,14 @@ def _long_names_for_extensionless_aliases(
     return long_names
 
 
+def _same_original_parent(first: OriginalNameMapping, second: OriginalNameMapping) -> bool:
+    if first.parent_frn and second.parent_frn:
+        return first.parent_frn.casefold() == second.parent_frn.casefold()
+
+    parent = PureWindowsPath(first.original_name).parent
+    return bool(parent.parts) and parent == PureWindowsPath(second.original_name).parent
+
+
 def _match_original_files(
     main_archive: str,
     originals_by_archive: dict[str, list[OriginalNameMapping]],
@@ -671,6 +679,7 @@ def _match_original_files(
                     and other.volume_id == original.volume_id
                     and (other.attribute_name or "") == (original.attribute_name or "")
                     and pattern.match(other.original_name)
+                    and _same_original_parent(original, other)
                     for other in alternatives
                 ):
                     continue
