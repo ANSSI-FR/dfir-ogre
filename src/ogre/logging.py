@@ -7,6 +7,17 @@ from pathlib import Path
 import yaml
 
 
+_LOG_CONTROL_CHARACTERS = {
+    ord(character): ascii(character)[1:-1]
+    for character in map(chr, (*range(32), *range(127, 160), 0x2028, 0x2029))
+}
+
+
+class _SingleLineFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return super().format(record).translate(_LOG_CONTROL_CHARACTERS)
+
+
 def _read_log_settings(conf_file: str) -> dict:
     with open(conf_file) as conf:
         return yaml.safe_load(conf) or {}
@@ -46,7 +57,7 @@ def init_logger(conf_file: str|None=None):
     # Suppress noisy output from evtx in all code paths
     logging.getLogger("evtx").setLevel(logging.ERROR)
 
-    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    formatter = _SingleLineFormatter("%(asctime)s - %(levelname)s - %(message)s")
 
     # Stdout handler
     stdout_handler = logging.StreamHandler()
@@ -75,6 +86,8 @@ def init_logger(conf_file: str|None=None):
         log_file,
         maxBytes=max_bytes,
         backupCount=backup_count,
+        encoding="utf-8",
+        errors="backslashreplace",
     )
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)

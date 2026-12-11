@@ -111,6 +111,25 @@ def _outcome(**overrides):
 
 
 class TestVariableResolver(TestCase):
+    def test_archive_and_sample_stems_cannot_supply_parent_components(self):
+        config = _configuration()
+        resolver = VariableResolver(config, _outcome())
+        output = _output(output_folder="$output_folder/$archive_name/$file_name")
+        with self.assertRaisesRegex(ValueError, "archive name"):
+            resolver.resolve_archive_output(output, "/evidence/...7z")
+
+        archive_output = resolver.resolve_archive_output(output, "/evidence/normal.7z")
+        for sample in ("...txt", "..$relative_path.txt"):
+            with self.subTest(sample=sample):
+                with self.assertRaisesRegex(ValueError, "sample name"):
+                    resolver.resolve_run_output(archive_output, "test", "Void", sample)
+        resolved = resolver.resolve_run_output(archive_output, "test", "Void", "$MFT")
+        self.assertTrue(resolved.output_folder.endswith("/normal/$MFT"))
+
+        config.output_folder = "output/$archive_name"
+        with self.assertRaisesRegex(ValueError, "archive name"):
+            resolver.resolve_archive_output(_output(output_folder="$output_folder"), "/evidence/...7z")
+
     def test_report_folder_uses_config_dir_tree_fallback_when_archive_has_none(self):
         resolver = VariableResolver(_configuration(), _outcome())
 

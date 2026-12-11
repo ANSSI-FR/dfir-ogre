@@ -10,11 +10,69 @@ import yaml
 from ogre.configuration import Mapping, load_mapping
 from ogre.dfir_orc_unpack import load_archive_metadata, unpack_dfir_orc
 from ogre.orc_mapping import read_getthis_mappings
+from ogre.sevenzip_rename_factory import rename_file
 
 from .hardening_helpers import TempFolderTestCase
 
 
 class TestDfirOrcUnpackHardening(TempFolderTestCase):
+    def test_mapped_paths_reject_collisions_between_ordinary_and_shortened_names(self):
+        work = Path(self.temp_folder)
+        main = work / "collection.7z"
+        long_member = "a" * 241 + ".data"
+        short_member = rename_file(long_member)
+        index = (
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\n"
+            f"{long_member},long.txt,,,\n"
+        )
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.writestr(index.encode(), "GetThis.csv")
+            archive.writestr(b"short", short_member)
+            archive.writestr(b"long", long_member)
+            archive.writestr(b"control", "control.txt")
+        mappings = [
+            Mapping(r"[0-9a-f]{64}$|control\.txt$", None, "unused.xml", "raw", True,
+                    False, 10, {}, []),
+            Mapping(None, r"long\.txt$", "unused.xml", "original", True, False, 10, {}, []),
+        ]
+
+        result = unpack_dfir_orc(str(main), None, None, mappings, str(work / "output"))
+
+        (control,) = result.valid_mapping
+        self.assertEqual(control.archive_file, "control.txt")
+        self.assertEqual(Path(control.file).read_bytes(), b"control")
+        self.assertEqual(sum("Ambiguous extraction destination" in e for e in result.errors), 2)
+
+    def test_getthis_symlink_is_rejected_without_evidence_inventory(self):
+        work = Path(self.temp_folder)
+        main = work / "collection.7z"
+        collection = work / "collection"
+        collection.mkdir()
+        regular_index = collection / "GetThis.csv"
+        regular_index.write_text(
+            "SampleName,FullName,CreationDate,LastModificationDate,SnapshotID\n"
+            "sample.data,sample.txt,,,\n",
+            encoding="utf-8",
+        )
+        index = work / "GetThis.csv"
+        try:
+            index.symlink_to("collection/GetThis.csv")
+        except (NotImplementedError, OSError):
+            self.skipTest("Symbolic link creation is unavailable")
+        with py7zr.SevenZipFile(main, "w") as archive:
+            archive.write(regular_index, "collection/GetThis.csv")
+            archive.write(index, index.name)
+            archive.writestr(b"original", "collection/sample.data")
+            archive.writestr(b"unindexed", "sample.data")
+        mapping = Mapping(None, r"sample\.txt$", "unused.xml", "original", True, False, 10, {}, [])
+
+        result = unpack_dfir_orc(str(main), None, None, [mapping], str(work / "output"))
+
+        (mapped,) = result.valid_mapping
+        self.assertEqual(mapped.archive_file, "collection/sample.data")
+        self.assertEqual(Path(mapped.file).read_bytes(), b"original")
+        self.assertTrue(any("not a unique regular file" in e for e in result.errors), result.errors)
+
     def _escaped_path(self, filename):
         path = os.path.abspath(os.path.join(self.temp_folder, "..", filename))
         self.addCleanup(lambda: os.path.exists(path) and os.remove(path))

@@ -7,6 +7,47 @@ from .hardening_helpers import TempFolderTestCase
 
 
 class TestOrcMetadata(TempFolderTestCase):
+    def test_archive_definition_rejects_unsafe_output_path_metadata(self):
+        definition = {
+            "hostname": "Host-01.example",
+            "id": "collection-01",
+            "timestamp": "20250904_221144",
+            "dir_tree": "case/collection",
+            "unencrypted_data_files": ["SampleOrc.7z"],
+        }
+        for field, value in (
+            ("hostname", "../another_case"),
+            ("hostname", r"host\other"),
+            ("hostname", "C:host"),
+            ("hostname", ".. "),
+            ("id", "collection/../../elsewhere"),
+            ("dir_tree", "/another_case"),
+            ("dir_tree", r"case\..\elsewhere"),
+            ("dir_tree", "case/.. /elsewhere"),
+            ("dir_tree", "C:/case"),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValueError):
+                    load_archive_metadata(json.dumps({**definition, field: value}))
+
+        outcome = load_archive_metadata(json.dumps(definition))
+        self.assertEqual(outcome.computer_name, "Host-01.example")
+        self.assertEqual(outcome.dir_tree, "case/collection")
+
+    def test_outcome_file_rejects_unsafe_report_fields(self):
+        outcome_file = os.path.join(self.temp_folder, "Outcome.json")
+        outcome = {
+            "computer_name": "HOST",
+            "id": "{collection-01}",
+            "command_set": [{"archive": {"name": "SampleOrc.7z"}}],
+        }
+        for field, value in (("computer_name", "../outside"), ("id", "{../outside}")):
+            with self.subTest(field=field):
+                with open(outcome_file, "w", encoding="utf-8") as file:
+                    json.dump({"dfir-orc": {"outcome": {**outcome, field: value}}}, file)
+                with self.assertRaises(ValueError):
+                    load_archive_metadata(outcome_file)
+
     def test_empty_archive_metadata_input_raises_clear_error(self):
         with self.assertRaises(Exception) as context:
             load_archive_metadata("   ")

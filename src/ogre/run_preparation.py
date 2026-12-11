@@ -40,6 +40,7 @@ from .folder_input import (
     validate_folder_root,
 )
 from .logging import init_logger
+from .orc_metadata import validate_path_component
 from .output_naming import OutputNameRegistry, expand_relative_path
 from .process_runner import read_source_timezone_with_timeout
 from .registry_replay import (
@@ -110,11 +111,14 @@ class VariableResolver:
     ) -> OutputConfiguration:
         resolved = copy.deepcopy(output)
         archive_name = source_name if source_name is not None else Path(archive).stem
+        output_folder = resolved.output_folder.replace("$output_folder", self.configuration.output_folder)
+        base_file_name = resolved.base_file_name.replace("$output_folder", self.configuration.output_folder)
+        if isinstance(self.outcome, OrcOutcome) and any(
+            "$archive_name" in template for template in (output_folder, base_file_name)
+        ):
+            validate_path_component(archive_name, "archive name")
         output_folder = (
-            resolved.output_folder.replace(
-                "$output_folder", self.configuration.output_folder
-            )
-            .replace("$archive_name", archive_name)
+            output_folder.replace("$archive_name", archive_name)
             .replace("$case", self.configuration.case)
             .replace("$timestamp", self.timestamp)
         )
@@ -127,10 +131,7 @@ class VariableResolver:
         resolved.output_folder = output_folder
 
         resolved.base_file_name = (
-            resolved.base_file_name.replace(
-                "$output_folder", self.configuration.output_folder
-            )
-            .replace("$archive_name", archive_name)
+            base_file_name.replace("$archive_name", archive_name)
             .replace("$case", self.configuration.case)
             .replace("$timestamp", self.timestamp)
         )
@@ -146,6 +147,12 @@ class VariableResolver:
     ) -> OutputConfiguration:
         resolved = copy.deepcopy(output)
         file_name = Path(file_path).stem
+        if isinstance(self.outcome, OrcOutcome) and any(
+            "$file_name" in template for template in (output.output_folder, output.base_file_name)
+        ):
+            validate_path_component(file_name, "sample name", allow_dollar=True)
+            if "$relative_path" in file_name:
+                raise ValueError(f"Invalid ORC sample name path template value: {file_name!r}")
         resolved.output_folder = (
             resolved.output_folder.replace("$mapping_label", mapping_label)
             .replace("$parser", parser)

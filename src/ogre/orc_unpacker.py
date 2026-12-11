@@ -95,6 +95,18 @@ def _registry_member_path(member: str) -> str:
     return PurePosixPath(*parts).as_posix()
 
 
+def _member_destination(member: str) -> str:
+    name = _registry_member_path(member)
+    return rename_file(name) if need_rename(name) else name
+
+
+def _mapped_member_path(member: str, folder: str, conflicts: set[str]) -> str:
+    destination = _member_destination(member)
+    if os.path.normcase(destination) in conflicts:
+        raise UnsafeArchivePathError(f"Ambiguous extraction destination for '{member}'")
+    return _safe_archive_member_path(destination, folder)
+
+
 def _archive_signature(path: str) -> tuple[int, ...]:
     metadata = os.stat(path)
     return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
@@ -169,7 +181,7 @@ class _ArchiveEvidenceInventory:
 
     def collect(
         self, archive: str, password: str | None, archive_signature: tuple[int, ...],
-        members, rows: list[OriginalNameMapping], unreadable: set[PurePosixPath],
+        members, rows: list[OriginalNameMapping], unreadable: set[PurePosixPath], conflicts: set[str],
     ) -> None:
         container = self.nested_members.get(archive)
         if container is None:
@@ -182,27 +194,22 @@ class _ArchiveEvidenceInventory:
             )
             self.signatures[archive] = archive_signature
 
-        destinations: Counter[str] = Counter()
-        available = []
-        for member in members:
-            try:
-                name = _registry_member_path(member.filename)
-                target = rename_file(name) if need_rename(name) else name
-            except UnsafeArchivePathError:
-                continue
-            destinations[os.path.normcase(target)] += 1
-            available.append((member, name, target))
         by_sample = defaultdict(list)
         for row in rows:
             by_sample[row.sample_name].append(row)
         extract_logs = _companion_extractor(archive, password, archive_signature, log_root)
         extract_hives = None
 
-        for member, name, target in available:
+        for member in members:
             raw_member = member.filename
+            try:
+                name = _registry_member_path(raw_member)
+                target = _member_destination(name)
+            except UnsafeArchivePathError:
+                continue
             evidence_rows = by_sample.get(name, ())
             reason = None
-            if destinations[os.path.normcase(target)] > 1:
+            if os.path.normcase(target) in conflicts:
                 reason = "ambiguous"
             elif not member.is_file or member.uncompressed is None or member.uncompressed < 0:
                 reason = "io_error"
@@ -365,7 +372,7 @@ def unpack_dfir_orc(
     archive_file_mapping, original_file_mapping = partition_mappings(mapping)
     nested_listings = {}
     # Build file mapping for original files in the archive
-    originals_by_archive, mapping_errors = _build_file_mapping(
+    originals_by_archive, conflicts_by_archive, mapping_errors = _build_file_mapping(
         archive, sub_archives, inner_archive_password, archive_extract_folder,
         evidence_inventory=evidence_inventory, main_password=password,
         nested_listings=nested_listings if archive_file_mapping else None,
@@ -386,6 +393,7 @@ def unpack_dfir_orc(
             inner_archive_password,
             archive_extract_folder,
             nested_listings,
+            conflicts_by_archive,
         )
 
         for mapping_candidate in archive_mapping:
@@ -407,6 +415,7 @@ def unpack_dfir_orc(
             password,
             inner_archive_password,
             archive_extract_folder,
+            conflicts_by_archive,
         )
 
         for mapping_candidate in original_mapping:
@@ -445,34 +454,29 @@ def _extract_nested_archives(
     """
     inner_archive_folder = os.path.join(temp_folder, INNER_TEMP_ARCHIVE)
     os.makedirs(inner_archive_folder, exist_ok=True)
-    files_to_extract = []
     inner_archive_path = []
     with py7zr.SevenZipFile(archive, password=password) as file7z:
-        if registry_replay:
-            nested = []
-            for member in file7z.files:
-                file = member.filename
-                if not file.lower().endswith(".7z"):
-                    continue
-                try:
-                    name = _registry_member_path(file)
-                    if not member.is_file:
-                        raise UnsafeArchivePathError(f"Nested archive member '{file}' is not a regular file")
-                except UnsafeArchivePathError as error:
-                    inner_archive_path.append(NestedArchive("", str(error)))
-                    continue
-                nested.append((file, os.path.normcase(name)))
-            counts = Counter(name for _, name in nested)
-            for file, name in nested:
-                if counts[name] > 1:
-                    inner_archive_path.append(NestedArchive("", f"Ambiguous nested archive member '{file}'"))
-                else:
-                    files_to_extract.append(file)
-        else:
-            files_to_extract = [file for file in file7z.getnames() if file.lower().endswith(".7z")]
+        nested = []
+        for member in file7z.files:
+            file = member.filename
+            if not file.lower().endswith(".7z"):
+                continue
+            try:
+                name = _registry_member_path(file)
+            except UnsafeArchivePathError as error:
+                inner_archive_path.append(NestedArchive("", str(error)))
+                continue
+            nested.append((file, os.path.normcase(name), member.is_file))
+    counts = Counter(name for _, name, _ in nested)
 
     # extract inner archive one by one to avoid errors
-    for file in files_to_extract:
+    for file, name, regular in nested:
+        if not regular:
+            inner_archive_path.append(NestedArchive("", f"Nested archive member '{file}' is not a regular file"))
+            continue
+        if counts[name] > 1:
+            inner_archive_path.append(NestedArchive("", f"Ambiguous nested archive member '{file}'"))
+            continue
         try:
             inner_file = _safe_archive_member_path(file, inner_archive_folder)
         except UnsafeArchivePathError as e:
@@ -496,7 +500,7 @@ def _build_file_mapping(
     evidence_inventory: _ArchiveEvidenceInventory | None = None,
     main_password: str | None = None,
     nested_listings: dict[str, tuple[tuple[int, ...], list[str]]] | None = None,
-) -> tuple[dict[str, list[OriginalNameMapping]], list[str]]:
+) -> tuple[dict[str, list[OriginalNameMapping]], dict[str, set[str]], list[str]]:
     """
     Read collection CSVs at any depth in each sub-archive.
     SampleName paths are relative to the directory containing GetThis.csv.
@@ -507,9 +511,10 @@ def _build_file_mapping(
         password: Optional password for archive decryption
         temp_folder: Temporary folder for extraction
 
-    Returns the original names grouped by archive and any index read errors.
+    Returns original names and ambiguous destinations by archive, and index read errors.
     """
     originals_by_archive: dict[str, list[OriginalNameMapping]] = defaultdict(list)
+    conflicts_by_archive: dict[str, set[str]] = {}
     errors = []
     archives = [*sub_archives, main_archive]
     for archive in archives:
@@ -524,29 +529,32 @@ def _build_file_mapping(
             save_listing = nested_listings is not None and not is_main
             signature = _archive_signature(archive) if evidence_inventory is not None or save_listing else None
             with py7zr.SevenZipFile(archive, password=archive_password) as file7z:
-                archive_members = list(file7z.files) if evidence_inventory is not None else None
-                if archive_members is None:
-                    file_list = file7z.getnames()
-                else:
-                    file_list = [member.filename for member in archive_members]
-                    regular = {member.filename for member in archive_members if member.is_file}
-                    counts = Counter(os.path.normcase(PurePosixPath(
-                        member.replace("\\", "/")
-                    ).as_posix()) for member in file_list)
+                archive_members = file7z.files
+                counts: Counter[str] = Counter()
+                for member in archive_members:
+                    try:
+                        destination = _member_destination(member.filename)
+                    except UnsafeArchivePathError:
+                        continue
+                    counts[os.path.normcase(destination)] += 1
+                conflicts = {destination for destination, count in counts.items() if count > 1}
+                conflicts_by_archive[archive] = conflicts
                 if save_listing:
-                    nested_listings[archive] = signature, file_list
-                for file in file_list:
+                    nested_listings[archive] = signature, [member.filename for member in archive_members]
+                for member in archive_members:
+                    file = member.filename
                     normalized = PurePosixPath(file.replace("\\", "/"))
                     if normalized.name.casefold() != FILE_NAME_MAPPING.casefold():
                         continue
                     try:
                         get_this_file = _safe_archive_member_path(file, inner_folder)
-                        if evidence_inventory is not None:
-                            name = _registry_member_path(file)
-                            if file not in regular or counts[os.path.normcase(name)] > 1:
-                                raise UnsafeArchivePathError(f"GetThis member '{file}' is not a unique regular file")
+                        name = _registry_member_path(file)
+                        if not member.is_file or os.path.normcase(name) in conflicts:
+                            raise UnsafeArchivePathError(f"GetThis member '{file}' is not a unique regular file")
                         file7z.reset()
                         file7z.extract(inner_folder, [file])
+                        if not os.path.isfile(get_this_file) or os.path.islink(get_this_file):
+                            raise UnsafeArchivePathError(f"GetThis member '{file}' was not extracted as a regular file")
                         loaded = read_getthis_mappings(
                             get_this_file, archive, normalized.parent.as_posix(),
                             index_member=file, registry_replay=evidence_inventory is not None,
@@ -563,13 +571,15 @@ def _build_file_mapping(
                         )
 
                 if evidence_inventory is not None:
-                    evidence_inventory.collect(archive, archive_password, signature, archive_members, rows, unreadable)
+                    evidence_inventory.collect(
+                        archive, archive_password, signature, archive_members, rows, unreadable, conflicts,
+                    )
         except Exception as e:
             errors.append(
                 f"An error occured while searching for {FILE_NAME_MAPPING} in archive {main_archive}/{archive}. Error: {e}"
             )
 
-    return originals_by_archive, errors
+    return originals_by_archive, conflicts_by_archive, errors
 
 
 def _matching_original(file: FileMapping, original: OriginalNameMapping) -> None:
@@ -636,6 +646,7 @@ def _match_original_files(
     password: Optional[str],
     inner_archive_password: Optional[str],
     archive_extract_folder: str,
+    conflicts_by_archive: dict[str, set[str]],
 ) -> List[FileMapping]:
     patterns = [
         (mapping, compile_mapping_pattern(mapping, "original_file_pattern"))
@@ -656,7 +667,7 @@ def _match_original_files(
             os.path.join(archive_extract_folder, ".files") if is_main
             else _inner_archive_extract_folder(archive, archive_extract_folder)
         )
-        to_extract = FilesToExtract()
+        conflicts = conflicts_by_archive[archive]
         candidates: list[FileMapping] = []
         long_names = _long_names_for_extensionless_aliases(originals) if check_short_names else {}
         for original in originals:
@@ -697,27 +708,7 @@ def _match_original_files(
                     volume_id=original.volume_id,
                 )
                 candidates.append(file)
-                try:
-                    _safe_archive_member_path(member, extract_folder)
-                    destination = rename_file(member) if need_rename(member) else member
-                    file.file = _safe_archive_member_path(destination, extract_folder)
-                except UnsafeArchivePathError as error:
-                    file.error = str(error)
-                    continue
-                to_extract.add(member, destination)
-
-        if to_extract.len():
-            logger.info(
-                "Extracting %d files matching original names from archive '%s'",
-                to_extract.len(),
-                archive,
-            )
-            try:
-                extract_7z_files(archive, to_extract, extract_folder, archive_password)
-            except Exception as error:
-                _check_extracted_files(candidates, archive, error)
-            else:
-                _check_extracted_files(candidates, archive)
+        _extract_mapped_members(archive, archive_password, extract_folder, candidates, conflicts)
         file_mappings.extend(candidates)
     return file_mappings
 
@@ -727,6 +718,7 @@ def _match_archive_members(
     patterns: list[tuple[Mapping, re.Pattern[str]]],
     originals: dict[str, OriginalNameMapping],
     extract_folder: str,
+    conflicts: set[str],
     nested_member: str | None = None,
 ) -> list[FileMapping]:
     archive_name = Path(nested_member).stem if nested_member else ""
@@ -749,7 +741,7 @@ def _match_archive_members(
             )
             candidates.append(candidate)
             try:
-                candidate.file = _safe_archive_member_path(member, extract_folder)
+                candidate.file = _mapped_member_path(member, extract_folder, conflicts)
             except UnsafeArchivePathError as error:
                 candidate.error = str(error)
                 continue
@@ -767,6 +759,7 @@ def _match_archive_files(
     inner_archive_password: str | None,
     archive_extract_folder: str,
     nested_listings: dict[str, tuple[tuple[int, ...], list[str]]],
+    conflicts_by_archive: dict[str, set[str]],
 ) -> list[FileMapping]:
     patterns = [
         (mapping, compile_mapping_pattern(mapping, "archive_file_pattern"))
@@ -776,19 +769,25 @@ def _match_archive_files(
         return []
 
     root_folder = os.path.join(archive_extract_folder, ".files")
+    conflicts = conflicts_by_archive[archive]
     with py7zr.SevenZipFile(archive, password=password) as root:
         candidates = _match_archive_members(
             root.getnames(),
             patterns,
             build_original_lookup(originals_by_archive.get(archive, [])),
             root_folder,
+            conflicts,
         )
         ordinary = []
         oversized = []
+        non_files = {member.filename for member in root.files if not member.is_file}
         for candidate in candidates:
             if candidate.error:
                 continue
-            if need_rename(candidate.archive_file):
+            if candidate.archive_file in non_files:
+                candidate.error = f"Archive member '{candidate.archive_file}' is not a regular file"
+                continue
+            if need_rename(_registry_member_path(candidate.archive_file)):
                 oversized.append(candidate)
             else:
                 ordinary.append(candidate)
@@ -802,7 +801,7 @@ def _match_archive_files(
                 _check_extracted_files(ordinary, archive)
 
     if oversized:
-        _extract_mapped_members(archive, password, root_folder, oversized)
+        _extract_mapped_members(archive, password, root_folder, oversized, conflicts)
 
     for sub_archive in sub_archives:
         try:
@@ -813,6 +812,7 @@ def _match_archive_files(
                 patterns,
                 build_original_lookup(originals_by_archive.get(sub_archive, [])),
                 nested_listings.get(sub_archive),
+                conflicts_by_archive[sub_archive],
             )
             candidates.extend(nested)
         except Exception as error:
@@ -827,6 +827,7 @@ def _match_inner_archive_files(
     patterns: list[tuple[Mapping, re.Pattern[str]]],
     originals: dict[str, OriginalNameMapping],
     listing: tuple[tuple[int, ...], list[str]] | None,
+    conflicts: set[str],
 ) -> list[FileMapping]:
     extract_folder = _inner_archive_extract_folder(archive, archive_extract_folder)
     os.makedirs(extract_folder, exist_ok=True)
@@ -838,9 +839,9 @@ def _match_inner_archive_files(
     else:
         with py7zr.SevenZipFile(archive, password=password) as nested:
             members = nested.getnames()
-    candidates = _match_archive_members(members, patterns, originals, extract_folder, nested_member)
+    candidates = _match_archive_members(members, patterns, originals, extract_folder, conflicts, nested_member)
 
-    _extract_mapped_members(archive, password, extract_folder, candidates)
+    _extract_mapped_members(archive, password, extract_folder, candidates, conflicts)
     return candidates
 
 
@@ -849,21 +850,20 @@ def _extract_mapped_members(
     password: str | None,
     extract_folder: str,
     candidates: list[FileMapping],
+    conflicts: set[str],
 ) -> None:
     to_extract = FilesToExtract()
     for candidate in candidates:
         if candidate.error:
             continue
         member = candidate.archive_file
-        destination = member
-        if need_rename(member):
-            destination = rename_file(member)
-            try:
-                candidate.file = _safe_archive_member_path(destination, extract_folder)
-            except UnsafeArchivePathError as error:
-                candidate.error = str(error)
-                continue
-        to_extract.add(member, destination)
+        try:
+            if not candidate.file:
+                candidate.file = _mapped_member_path(member, extract_folder, conflicts)
+        except UnsafeArchivePathError as error:
+            candidate.error = str(error)
+            continue
+        to_extract.add(member, os.path.relpath(candidate.file, extract_folder))
 
     if to_extract.len():
         logger.info("Extracting %d files from archive '%s'", to_extract.len(), archive)

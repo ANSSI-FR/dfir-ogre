@@ -9,6 +9,17 @@ from typing import List, Optional
 import dateutil.parser
 
 
+def validate_path_component(value: str, field: str, *, allow_dollar: bool = False) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.endswith((".", " "))
+        or any(character in value for character in "/\\:\x00")
+        or (not allow_dollar and "$" in value)
+    ):
+        raise ValueError(f"Invalid ORC {field} path component: {value!r}")
+
+
 @dataclass
 class OrcOutcome:
     id: str
@@ -16,6 +27,15 @@ class OrcOutcome:
     date: datetime
     dir_tree: Optional[str]
     archives: List[str]
+
+    def __post_init__(self) -> None:
+        validate_path_component(self.computer_name, "computer name")
+        validate_path_component(self.id, "id")
+        if self.dir_tree is not None and self.dir_tree != "":
+            if not isinstance(self.dir_tree, str):
+                raise ValueError("ORC dir_tree must be a relative directory path")
+            for component in re.split(r"[/\\]", self.dir_tree):
+                validate_path_component(component, "dir_tree")
 
 
 def load_archive_metadata(archive_path: str) -> OrcOutcome:
@@ -43,7 +63,7 @@ def load_archive_metadata(archive_path: str) -> OrcOutcome:
     pattern = re.compile(
         ".+_(WorkStation|Server|DomainController)_(?P<machine_name>.+)_.+.7z"
     )
-    matched = pattern.match(archives[0])
+    matched = pattern.match(Path(archives[0]).name)
     if matched and "machine_name" in pattern.groupindex.keys():
         computer_name = matched.group("machine_name")
     else:
@@ -129,7 +149,7 @@ def _load_outcome_file(outcome_file) -> OrcOutcome:
             pattern = re.compile(
                 ".+_(WorkStation|Server|DomainController)_(?P<machine_name>.+)_.+.json"
             )
-            matched = pattern.match(outcome_file)
+            matched = pattern.match(Path(outcome_file).name)
             if matched and "machine_name" in pattern.groupindex.keys():
                 computer_name = matched.group("machine_name")
             else:
