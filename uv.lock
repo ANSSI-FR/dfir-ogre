@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "dfir-ogre"
-version = "2.0.0b2"
+version = "2.0.0b4"
 source = { editable = "." }
 dependencies = [
     { name = "chdb" },
@@ -416,8 +416,8 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "chdb", specifier = ">=4.0.2" },
-    { name = "dfir-ogre-common", git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=f9a9bafad86bb9d7daf07cfddfa4876920a4be56" },
-    { name = "dfir-ogre-plugin-windows", git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git?rev=fe51fac16cba5b3761bcdbdd1fb0a950ca986f54" },
+    { name = "dfir-ogre-common", git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=15c80653bf016ef7d10ae8e023d210ee47c54758" },
+    { name = "dfir-ogre-plugin-windows", git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git?rev=4e1520920c71f8f19572db0bed59fd56347eb12c" },
     { name = "py7zr", specifier = ">=1.1.4" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "tabulate", specifier = ">=0.9.0" },
@@ -425,13 +425,13 @@ requires-dist = [
 
 [[package]]
 name = "dfir-ogre-common"
-version = "2.0.0b2"
-source = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=f9a9bafad86bb9d7daf07cfddfa4876920a4be56#f9a9bafad86bb9d7daf07cfddfa4876920a4be56" }
+version = "2.0.0b4"
+source = { git = "https://github.com/ANSSI-FR/dfir-ogre-common.git?rev=15c80653bf016ef7d10ae8e023d210ee47c54758#15c80653bf016ef7d10ae8e023d210ee47c54758" }
 
 [[package]]
 name = "dfir-ogre-plugin-windows"
-version = "2.0.0b2"
-source = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git?rev=fe51fac16cba5b3761bcdbdd1fb0a950ca986f54#fe51fac16cba5b3761bcdbdd1fb0a950ca986f54" }
+version = "2.0.0b4"
+source = { git = "https://github.com/ANSSI-FR/dfir-ogre-plugin-windows.git?rev=4e1520920c71f8f19572db0bed59fd56347eb12c#4e1520920c71f8f19572db0bed59fd56347eb12c" }
 dependencies = [
     { name = "construct" },
     { name = "cryptography" },
